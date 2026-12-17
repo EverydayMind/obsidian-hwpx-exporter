@@ -37,7 +37,7 @@ export async function resolveDecompositionSave(host: ExportProviderHost, args: R
     if (Object.keys(args).length !== keys.length || keys.some((k) => !(k in args)))
         throw new DeriveProviderError(
             'INVALID_ARGUMENT',
-            'Exact decomposition arguments required; profile arguments are mutually exclusive.'
+            `Exact decomposition arguments required; profile arguments are mutually exclusive. Missing: ${keys.filter((key) => !(key in args)).join(', ') || '(none)'}. Use exactly: ${keys.join(', ')}.`
         );
     const template = userPath(args.template_output_path),
         text = userPath(args.text_output_path);

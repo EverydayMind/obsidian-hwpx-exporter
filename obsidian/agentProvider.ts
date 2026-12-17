@@ -19,6 +19,7 @@ import type { TemplateInspection } from '../src/templateInspector';
 import { hasUnboundThirdPartyCapture } from './agentCaptureGuard';
 import { captureReport } from './captureReport';
 import { preflightIdentity } from './preflightIdentity';
+import { inspectionFailureReason } from './preflightTemplate';
 import { safeSelectionSummary, type SelectionSummary } from '../src/selectionObservation';
 import { isRecordedObservedBlockIndex } from '../src/observedBlockIndex';
 import { observedBlockPage } from './observedBlockPage';
@@ -146,7 +147,7 @@ export interface ExportProviderHost {
     /** Whether an image link of the note resolves to an embeddable Vault file. */
     resolvesImage(source: string, notePath: string): boolean;
     /** Runs the converter with the export settings, without rendered-block capture, writing to an absolute path. */
-    convert(markdown: string, notePath: string, templatePath: string, outputAbsolutePath: string, signal?: AbortSignal, noteIdentity?: { sha256: string; sizeBytes: number }, captureBlockIndex?: boolean): Promise<ConversionReport | { report: ConversionReport; templateSha256: string; inspection?: TemplateInspection; artifactId?: string | null; configDigest?: string; inputDependencies?: InputDependency[] | null; templateAndImageDependencies?: InputDependency[]; selectionSummary?: SelectionSummary; blockIndex?: unknown } | void>;
+    convert(markdown: string, notePath: string, templatePath: string, outputAbsolutePath: string, signal?: AbortSignal, noteIdentity?: { sha256: string; sizeBytes: number }, captureBlockIndex?: boolean): Promise<ConversionReport | { report: ConversionReport; templateSha256: string; inspection?: TemplateInspection; inspectionError?: string; artifactId?: string | null; configDigest?: string; inputDependencies?: InputDependency[] | null; templateAndImageDependencies?: InputDependency[]; selectionSummary?: SelectionSummary; blockIndex?: unknown } | void>;
     /** Markers the template defines or mistypes (src/templateInspector.ts). */
     inspectTemplate?(templatePath: string): Promise<TemplateInspection>;
     /** Whether a file or folder already exists at this Vault path. */
@@ -424,7 +425,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
         if (!note) throw new ToolError('NOT_FOUND', L({ ko: `Vault에 이 노트가 없다: ${notePath}`, en: `Note not found in the Vault: ${notePath}` }), true);
         const bundle = args.derive_from === undefined ? undefined : validatedBundle(args.derive_from);
         if (bundle && (args.template !== undefined || args.expected_template_sha256 !== undefined))
-            throw new ToolError('INVALID_ARGUMENT', L({ ko: 'derive_from와 template은 함께 지정할 수 없다.', en: "derive_from and template cannot be specified together." }));
+            throw new ToolError('INVALID_ARGUMENT', L({ ko: 'derive_from와 template은 함께 지정할 수 없다. expected_template_sha256도 derive_from와 함께 지정할 수 없다. 둘 중 한 방식의 인자만 사용한다.', en: "derive_from and template cannot be specified together. Neither can derive_from and expected_template_sha256. Use arguments for only one approach." }));
         const template = bundle ? bundle.sample_path : (await loadNoteTemplate(host, notePath, args.template, args.expected_template_sha256)).path;
 
         let customOutputPath: string | undefined;
@@ -782,7 +783,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 L({ ko: `템플릿 폴더: ${options.templateFolderPath || '/ (Vault 최상위)'} · 템플릿 ${templates.length}개${templates.length ? '' : ' (이 폴더 바로 아래에 .hwpx가 없어 내보낼 수 없다)'}`, en: `Template folder: ${options.templateFolderPath || "/ (Vault root)"} · Templates: ${templates.length}${templates.length ? '' : " (cannot export: no .hwpx files directly inside this folder)"}` }),
                 ...templates.slice(0, MAX_LISTED).map((template) => `- ${template}`),
                 ...(templates.length > MAX_LISTED ? [L({ ko: `… 템플릿 ${templates.length - MAX_LISTED}개 더 있음`, en: `… Templates: ${templates.length - MAX_LISTED} more` })] : []),
-                L({ ko: `저장 위치: ${options.outputMode === 'fixed_folder' ? `고정 폴더 ${options.fixedOutputFolder}` : '노트와 같은 폴더'} · 파일 이름: ${options.namingPattern} · 같은 이름이 있으면 ${options.appendSequenceOnConflict ? '-1, -2를 붙인다' : 'export_note는 거절한다(outputPath를 다르게 준다)'}`, en: `Output location: ${options.outputMode === 'fixed_folder' ? `fixed folder ${options.fixedOutputFolder}` : "same folder as the note"} · File name: ${options.namingPattern} · On a name conflict: ${options.appendSequenceOnConflict ? "append -1, -2" : "export_note rejects the export (specify a different outputPath)"}` }),
+                L({ ko: `저장 위치: ${options.outputMode === 'fixed_folder' ? `고정 폴더 ${options.fixedOutputFolder}` : '노트와 같은 폴더'} · 파일 이름: ${options.namingPattern} · 같은 이름이 있으면 ${options.appendSequenceOnConflict ? '기본 경로에는 -1, -2를 붙인다. 명시한 outputPath가 이미 있으면 export_note는 거절한다' : 'export_note는 거절한다(outputPath를 다르게 준다)'}`, en: `Output location: ${options.outputMode === 'fixed_folder' ? `fixed folder ${options.fixedOutputFolder}` : "same folder as the note"} · File name: ${options.namingPattern} · On a name conflict: ${options.appendSequenceOnConflict ? "append -1, -2 to the default path. export_note rejects an explicit outputPath that already exists" : "export_note rejects the export (specify a different outputPath)"}` }),
                 L({ ko: `H1 앞 쪽 나눔: ${options.pageBreakBeforeH1 ? '켬' : '끔'} · 그림 캡처: ${capture}`, en: `Page break before H1: ${options.pageBreakBeforeH1 ? "on" : "off"} · Image capture: ${capture}` }),
             ];
             return {
@@ -791,7 +792,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     templates: templates.length,
                     templatePaths: templates, templateFolderPath: options.templateFolderPath, markerCatalog, prefixMarkerSupport: 1, variantMarkerSupport: 1, captionFootnoteVariantSupport: 1, contextSpacerSupport: 1, decompositionSupport: 1, ...(host.renderDerived ? { deriveBundleSupport: 1 } : {}),
                     outputMode: options.outputMode,
-                    overwritesExisting: !options.appendSequenceOnConflict,
+                    overwritesExisting: false,
                 },
             };
         },
@@ -840,6 +841,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             let report: ConversionReport | undefined;
             let usedTemplateSha256: string | null = null;
             let inspection: TemplateInspection | undefined;
+            let inspectionError: string | undefined;
             let inspectedFrozenTemplate = false;
             let identity: ReturnType<typeof preflightIdentity> | null = null;
             let selectionSummary: SelectionSummary | null = null;
@@ -852,6 +854,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     report = conversion.report;
                     usedTemplateSha256 = conversion.templateSha256;
                     inspection = conversion.inspection;
+                    inspectionError = conversion.inspectionError;
                     inspectedFrozenTemplate = true;
                     identity = preflightIdentity({ pluginId: host.id, pluginVersion: host.version, notePath,
                         noteSha256: note.sha256, templatePath: template, templateSha256: usedTemplateSha256,
@@ -878,8 +881,8 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             if (!inspectedFrozenTemplate) {
                 try {
                     inspection = await host.inspectTemplate?.(template);
-                } catch {
-                    inspection = undefined;
+                } catch (error) {
+                    inspectionError = inspectionFailureReason(error);
                 }
             }
             const typos = (inspection?.unknownMarkers ?? []).filter((item) => item.suggestion);
@@ -888,6 +891,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             const codeBlocks = [...shape.codeLanguages.values()].reduce((sum, count) => sum + count, 0);
             const outputPath = host.outputPath(notePath);
             const notes = [
+                ...(inspectionError ? [L({ ko: `- 템플릿을 검사하지 못함: ${inspectionError}`, en: `- Template inspection failed: ${inspectionError}` })] : []),
                 ...templateWarnings.map((warning) => '- ' + warning.message),
                 ...(missing.length ? [L({ ko: `- 그림 ${missing.length}개를 찾지 못했거나 넣을 수 없는 형식이라 글자로 대체된다: ${listed(missing.map((source) => source || '(경로 없음)'))}`, en: `- Images: ${missing.length} missing or in an unsupported format will be replaced with text: ${listed(missing.map((source) => source || "(no path)"))}` })] : []),
                 ...(remote.length ? [L({ ko: `- 원격 그림 ${remote.length}개는 넣지 않고 글자로 대체된다: ${listed(remote)}`, en: `- Remote images: ${remote.length} will be replaced with text instead of embedded: ${listed(remote)}` })] : []),
@@ -928,7 +932,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     images: shape.images.length,
                     missingImages: missing.length,
                     remoteImages: remote.length,
-                    warnings: [...templateWarnings, ...warningsJson(report)],
+                    warnings: [...templateWarnings, ...(inspectionError ? [{ code: 'template_inspection_failed', message: L({ ko: `템플릿을 검사하지 못함: ${inspectionError}`, en: `Template inspection failed: ${inspectionError}` }) }] : []), ...warningsJson(report)],
                     templateTypos: typos.map((item) => ({ marker: item.marker, suggestion: item.suggestion ?? '' })),
                 },
                 _meta: { 'dev.agentinterop/resource': { path: notePath } },

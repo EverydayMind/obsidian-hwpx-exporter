@@ -54,7 +54,7 @@ export function mergeDependencies(dependencies: readonly InputDependency[]): Inp
 }
 export async function resolveDerivation(host: ExportProviderHost, args: JsonObject): Promise<ExportTarget> {
   const required = ['sample_path', 'expected_sample_sha256', 'profile_path', 'expected_profile_sha256', 'output_path'];
-  if (Object.keys(args).length !== required.length || required.some(key => !(key in args))) throw new DeriveProviderError('INVALID_ARGUMENT', 'Exact derivation arguments required.');
+  if (Object.keys(args).length !== required.length || required.some(key => !(key in args))) throw new DeriveProviderError('INVALID_ARGUMENT', `Exact derivation arguments required. Missing: ${required.filter(key => !(key in args)).join(', ') || '(none)'}. Use exactly: ${required.join(', ')}.`);
   const sample = userPath(args.sample_path), profile = userPath(args.profile_path), output = userPath(args.output_path);
   if (!sample.endsWith('.hwpx') || !profile.endsWith('.md') || !output.endsWith('.hwpx')) throw new DeriveProviderError('UNSUPPORTED_FORMAT', 'sample_path must be the .hwpx sample, profile_path the .md style profile note saved by Verbex save_style_profile for that sample, and output_path a new .hwpx in the template folder. Measure the sample with save_style_profile first, then follow read_style_profile nextStep.');
   const folder = host.options().templateFolderPath.replace(/\/$/, '');

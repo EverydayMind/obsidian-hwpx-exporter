@@ -62,7 +62,7 @@ What this gives you:
 - **No coupling between plugins.** The provider is a plain object on the plugin instance. This plugin does not import or depend on any agent plugin, and it works the same when none is installed.
 - **Everything stays local.** A tool call is an in-process function call inside Obsidian. There is no server to start, no port to open and no network request.
 - **You stay in control.** A host shows a plugin's tools to the model only after you approve them. Each tool declares its effect (`read` or `commit` here), so the host knows which calls only read and shows you the exact file before a `commit` tool writes it.
-- **A short tool list for the model.** Keywords and groups let a host offer a tool only when the request is about it, which matters for small models.
+- **A short tool list for the model.** Keywords and groups let a host offer a tool only when the request is about it.
 
 **Verbex** is currently the only agent host that implements agentinterop v1: [EverydayMind/obsidian-verbex](https://github.com/EverydayMind/obsidian-verbex).
 

@@ -4,6 +4,16 @@ import * as path from 'path';
 
 export const PREFLIGHT_MAX_FILE_BYTES = 32 * 1024 * 1024;
 
+/**
+ * The kind of a template inspection failure, for the model. The exception message is not
+ * forwarded: it can carry absolute file system paths.
+ */
+export function inspectionFailureReason(error: unknown): string {
+    const code = (error as { code?: unknown } | null)?.code;
+    const kind = error instanceof Error ? error.name : typeof error;
+    return `${kind}${typeof code === 'string' ? ` ${code}` : ''}`.replace(/[^A-Za-z0-9_ ]/g, '').slice(0, 64) || 'Error';
+}
+
 /** Read from one open handle with a hard allocation cap, even if the file grows. */
 export function readBoundedPreflightInput(inputPath: string, maxBytes: number): Buffer {
     const fd = fs.openSync(inputPath, 'r');
@@ -32,7 +42,7 @@ export async function withPreflightTemplate<T, I>(
     inspect: (frozenTemplatePath: string) => Promise<I>,
     maxBytes?: number,
     signal?: AbortSignal,
-): Promise<{ report: T; templateSha256: string; inspection?: I }> {
+): Promise<{ report: T; templateSha256: string; inspection?: I; inspectionError?: string }> {
     signal?.throwIfAborted();
     const templateBytes = maxBytes === undefined
         ? fs.readFileSync(templatePath)
@@ -43,7 +53,10 @@ export async function withPreflightTemplate<T, I>(
     const report = await convert(frozenTemplate);
     signal?.throwIfAborted();
     let inspection: I | undefined;
-    try { inspection = await inspect(frozenTemplate); } catch { /* Inspection is best-effort. */ }
+    let inspectionError: string | undefined;
+    try { inspection = await inspect(frozenTemplate); } catch (error) {
+        inspectionError = inspectionFailureReason(error);
+    }
     signal?.throwIfAborted();
-    return { report, templateSha256: createHash('sha256').update(templateBytes).digest('hex'), inspection };
+    return { report, templateSha256: createHash('sha256').update(templateBytes).digest('hex'), inspection, ...(inspectionError ? { inspectionError } : {}) };
 }
