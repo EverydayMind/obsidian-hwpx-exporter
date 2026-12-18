@@ -6,7 +6,7 @@ HWPX Exporter exports Markdown notes to Hangul (Hancom Office) HWPX documents. T
 
 ## Features
 
-- **Markdown → HWPX**: headings, paragraphs, bold/italic/strikethrough/highlight, links, lists (nested, numbered, tasks), tables (alignment, column widths), code blocks, quotes and Obsidian callouts, footnotes as real Hangul footnotes, images and `![[embeds]]`, inline `$math$`, horizontal rules and front matter.
+- **Markdown → HWPX**: headings, paragraphs, bold/italic/strikethrough/highlight, links, wikilinks (as the text the reading view shows), lists (nested, numbered, tasks), tables (alignment, column widths), code blocks, quotes and Obsidian callouts, footnotes as real Hangul footnotes, images and `![[embeds]]`, inline `$math$`, horizontal rules and front matter.
 - **Template-based formatting**: an `.hwpx` template holds markers such as `{{H1}}`, `{{BODY}}` and `{{QUOTE}}`. The character and paragraph formatting at each marker is applied to the matching part of the note. Design lives in the template, not in the plugin.
 - **Bundled templates**: a sample template with every marker, a Hangul report template, a KORDOC-style report form and six templates that reproduce popular themes (Obsidian default, Minimal, Things, AnuPpuccin, Blue Topaz, Primary).
 - **Template guide**: a Markdown note, *HWPX template authoring guide*, is installed next to the templates.

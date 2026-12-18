@@ -88,6 +88,24 @@ interface HtmlInlineFrame {
 // Obsidian syntax marked does not know
 // ============================================================
 
+/** Wikilinks display as plain text; keep embeds intact for image handling and diagnostics. */
+const WIKILINK_EXTENSION: TokenizerExtension = {
+    name: 'wikilink',
+    level: 'inline',
+    start(src: string) {
+        const index = src.indexOf('[[');
+        return index < 0 ? undefined : index > 0 && src[index - 1] === '!' ? index - 1 : index;
+    },
+    tokenizer(src: string) {
+        const match = /^(!?)\[\[([^\]\n]+)\]\]/.exec(src);
+        if (!match) return undefined;
+        if (match[1]) return { type: 'wikilink', raw: match[0], text: match[0] };
+        const pipe = match[2].indexOf('|');
+        const label = pipe >= 0 ? match[2].slice(pipe + 1).trim() : match[2].trimEnd().replace(/^#/, '').replace(/#/g, ' > ');
+        return { type: 'wikilink', raw: match[0], text: label };
+    },
+};
+
 /** `==text==` → highlight token (Obsidian highlight). */
 const HIGHLIGHT_EXTENSION: TokenizerExtension = {
     name: 'highlight',
@@ -156,9 +174,115 @@ const MATH_BLOCK_EXTENSION: TokenizerExtension = {
     },
 };
 
+// Longest emphasis span the lenient rule looks across; longer spans keep the default rules (bounds the scan cost).
+const LENIENT_EMPHASIS_SCAN = 4000;
+const INLINE_MATH_AT = new RegExp(INLINE_MATH_PATTERN.source, 'y');
+const charBefore = (s: string, i: number): string => {
+    if (i <= 0) return '';
+    const low = s.charCodeAt(i - 1);
+    return low >= 0xdc00 && low <= 0xdfff && i >= 2 ? s.slice(i - 2, i) : s[i - 1];
+};
+const charAt = (s: string, i: number): string => {
+    const code = s.codePointAt(i);
+    return code === undefined ? '' : String.fromCodePoint(code);
+};
+// Index just after a link's (...) part that starts at `from`: an <...> destination and quoted titles may hold ")".
+function linkDestinationEnd(s: string, from: number): number {
+    let i = from;
+    if (s[i] === '<') {
+        const close = s.indexOf('>', i + 1);
+        if (close >= 0 && !s.slice(i, close).includes('\n')) i = close + 1;
+    }
+    let depth = 1;
+    while (i < s.length && depth) {
+        const c = s[i];
+        if (c === '\\') { i += 2; continue; }
+        if ((c === '"' || c === "'") && /\s/.test(s[i - 1] ?? '')) {
+            const close = s.indexOf(c, i + 1);
+            if (close >= 0) { i = close + 1; continue; }
+        }
+        if (c === '(') depth++;
+        if (c === ')') depth--;
+        i++;
+    }
+    return i;
+}
+
+// Obsidian's reading view bolds **'X'**이 and 강조**'X'**, which CommonMark (and marked) leave literal because the
+// delimiter has punctuation inside and a letter outside. Take over only those runs; everything else goes to emStrong.
+// The character before the opener comes from this inline invocation's tokens (start of a nested call = line start).
+const LENIENT_EMPHASIS_EXTENSION: TokenizerExtension = {
+    name: 'lenientEmphasis',
+    level: 'inline',
+    start(src: string) { return src.search(/[*_]/); },
+    tokenizer(src, tokens) {
+        const opening = /^(\*+|_+)/.exec(src)?.[0];
+        if (!opening || opening.length > 3 || (opening.length === 3 && opening !== '***')) return undefined;
+        const previous = tokens[tokens.length - 1]?.raw ?? '';
+        const before = charBefore(previous, previous.length);
+        const first = charAt(src, opening.length);
+        if (!first || /\s/u.test(first)) return undefined;
+        const punct = (c: string) => !!c && /[\p{P}\p{S}]/u.test(c);
+        const word = (c: string) => !!c && /[\p{L}\p{N}]/u.test(c);
+        // Underscores between letters or digits stay literal (a_'b'_c, snake_case). The measured cases bold __'X'__이,
+        // so only the letter before the opener is checked.
+        if (opening[0] === '_' && word(before)) return undefined;
+        // A run is taken whole: the tail of a longer run that was not taken (a____'b'__c) stays with the default rules.
+        if (before === opening[0]) return undefined;
+        const openerBlocked = punct(first) && word(before);
+        const limit = Math.min(src.length, opening.length + LENIENT_EMPHASIS_SCAN);
+        for (let i = opening.length; i < limit;) {
+            if (src[i] === '\n') {
+                let j = i + 1;
+                while (src[j] === ' ' || src[j] === '\t') j++;
+                if (src[j] === '\n') break;
+            }
+            if (src[i] === '\\') { i += 2; continue; }
+            if (src[i] === '`') {
+                let open = i;
+                while (src[open] === '`') open++;
+                const run = open - i;
+                const runs = /`+/g;
+                runs.lastIndex = open;
+                let close: RegExpExecArray | null;
+                while ((close = runs.exec(src)) && close[0].length !== run) { /* skip unequal runs */ }
+                if (close) { i = close.index + run; continue; }
+                i = open;
+                continue;
+            }
+            if (src[i] === '$') {
+                INLINE_MATH_AT.lastIndex = i;
+                const math = INLINE_MATH_AT.exec(src);
+                if (math) { i += math[0].length; continue; }
+            }
+            if (src[i] === ']' && src[i + 1] === '(') {
+                i = linkDestinationEnd(src, i + 2);
+                continue;
+            }
+            if (src[i] !== opening[0]) { i++; continue; }
+            let end = i;
+            while (src[end] === opening[0]) end++;
+            if (end - i !== opening.length) { i = end; continue; }
+            const inner = charBefore(src, i);
+            const outer = charAt(src, end);
+            if (!inner || /\s/u.test(inner)) { i = end; continue; }
+            const closerBlocked = punct(inner) && word(outer);
+            if (!openerBlocked && !closerBlocked) return undefined;
+            const body = src.slice(opening.length, i);
+            const raw = src.slice(0, end);
+            if (opening.length === 3) {
+                const em = { type: 'em', raw: `*${body}*`, text: body, tokens: this.lexer.inlineTokens(body) };
+                return { type: 'strong', raw, text: `*${body}*`, tokens: [em] };
+            }
+            return { type: opening.length === 2 ? 'strong' : 'em', raw, text: body, tokens: this.lexer.inlineTokens(body) };
+        }
+        return undefined;
+    },
+};
+
 // A private instance so the global `marked` (and other plugins using it) stays untouched.
 const OBSIDIAN_MARKED = new Marked({ gfm: true, breaks: false })
-    .use({ extensions: [HIGHLIGHT_EXTENSION, FOOTNOTE_REF_EXTENSION, FOOTNOTE_DEF_EXTENSION, MATH_BLOCK_EXTENSION, MATH_INLINE_EXTENSION] });
+    .use({ extensions: [LENIENT_EMPHASIS_EXTENSION, HIGHLIGHT_EXTENSION, FOOTNOTE_REF_EXTENSION, FOOTNOTE_DEF_EXTENSION, MATH_BLOCK_EXTENSION, MATH_INLINE_EXTENSION, WIKILINK_EXTENSION] });
 
 // ============================================================
 // MarkoToPandocAdapter
@@ -1042,6 +1166,8 @@ export class MarkoToPandocAdapter {
 
     private convertInline(token: MarkedToken): PandocInline | PandocInline[] | null {
         switch (token.type) {
+            case 'wikilink':
+                return this.convertRawText(token.text ?? '');
             case 'mathInline':
                 return { t: 'Math', c: [{ t: 'InlineMath' }, token.text ?? ''] };
             case 'text': {

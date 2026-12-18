@@ -52,8 +52,8 @@ function applyTitlePlaceholder(mdContent: string, inputPath: string | null | und
 function findLiteralSyntax(markdown: string, report: ConversionReportCollector): void {
     const message = L({ ko: '지원하지 않는 Obsidian 문법이 글자 그대로 남음', en: "Unsupported Obsidian syntax remains as literal text" });
     mapOutsideCode(maskHtmlCommentsForLiteralSyntax(markdown), (text) => {
-        // Wikilinks have no target in an exported document (embeds ![[…]] are images).
-        for (const match of text.matchAll(/(?<!!)\[\[([^\]\n]+)\]\]/g)) report.add('literal_syntax', message, match[0].slice(0, 80));
+        // Image embeds have already been rewritten by the plugin; remaining embeds stay literal.
+        for (const match of text.matchAll(/!\[\[([^\]\n]+)\]\]/g)) report.add('literal_syntax', message, match[0].slice(0, 80));
         return text;
     });
 }
