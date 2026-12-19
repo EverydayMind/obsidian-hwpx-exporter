@@ -18,8 +18,10 @@ HWPX Exporter exports Markdown notes to Hangul (Hancom Office) HWPX documents. T
 ## Getting started
 
 1. Enable the plugin. On first run it creates the folder `HWPX templates` in your vault with the bundled templates and the template guide, and selects that folder in the settings. Existing files are never replaced.
-2. Open a note and run **Export current note to HWPX** from the command palette, or right-click a note or folder and choose **Export to HWPX**.
+2. Open a note and run **Export current note to HWPX** from the command palette. Alternatively, choose **Export to HWPX (choose template)** in the note or editor menu, or **Export folder to HWPX (choose template)** in a folder menu.
 3. The `.hwpx` file is written next to the note (or to a fixed folder) and opened with the default app.
+
+For a single note, a confirmation appears before writing when images are missing, render capture is off, or template markers look misspelled. You can remember the same findings for that note during the session. Enabling render capture here leaves the settings enabled. Data charts that cannot be rendered block export and show the available remedies.
 
 To restore the bundled templates or install them into another folder, run **Install bundled templates** or use the button in the settings.
 

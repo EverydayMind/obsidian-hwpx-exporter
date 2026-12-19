@@ -1,4 +1,7 @@
 import { readTemplateMode } from '../src/template-derive/templateMetadata';
+import { preExportCheck, preExportDecision } from './preExportCheck';
+import { PreExportModal } from './preExportModal';
+import { MarkdownToHwpx } from '../src/markdownToHwpx';
 import { L, getLocale, initLocale } from '../src/locale';
 import { agentSkillNames, hostSkillSupport } from './agentSkills';
 import { loadNoteTemplate, preferredTemplatePaths, assertVaultRealPath, hasNormalizedDiskPath, templateDerivedMode, TEMPLATE_MAX_BYTES, type TemplateLoaderHost } from './templateLoader';
@@ -61,7 +64,7 @@ const DEFAULT_TEMPLATE_FOLDER = 'HWPX templates';
 const HWP_HANDS_PLUGIN_ID = 'hwp-hands';
 
 function exportWithTemplateMenuTitle(): string {
-    return L({ ko: 'HWPX Exporter: 템플릿으로 내보내기', en: 'HWPX Exporter: Export with template' });
+    return L({ ko: 'HWPX로 내보내기 (템플릿 선택)', en: 'Export to HWPX (choose template)' });
 }
 
 function installBundledTemplatesCommandName(): string {
@@ -262,6 +265,8 @@ class TemplateInspectionModal extends Modal {
 
 export default class HWPXExporterPlugin extends Plugin {
     settings: HWPXExporterSettings = { ...DEFAULT_SETTINGS };
+    private preExportRemembered = new Set<string>();
+    private preExportTemplates = new Map<string, { mtime: number; size: number; inspection: TemplateInspection }>();
     private agentProvider?: AgentCapabilityProvider;
     private settingTab?: HWPXExporterSettingTab;
 
@@ -340,7 +345,7 @@ export default class HWPXExporterPlugin extends Plugin {
 
                 if (file instanceof TFolder) {
                     menu.addItem((item) => {
-                        item.setTitle(L({ ko: 'HWPX Exporter: 폴더를 템플릿으로 내보내기', en: 'HWPX Exporter: Export folder with template' }))
+                        item.setTitle(L({ ko: '폴더를 HWPX로 내보내기 (템플릿 선택)', en: 'Export folder to HWPX (choose template)' }))
                             .setIcon('folder-output')
                             .onClick(() => void this.exportFolderAfterTemplatePrompt(file));
                     });
@@ -860,7 +865,62 @@ export default class HWPXExporterPlugin extends Plugin {
         }
     }
 
-    private async exportFileWithNotice(file: TFile, templatePath: string, customOutputPath?: string): Promise<void> {
+    private async exportFileWithNotice(file: TFile, templatePath: string, customOutputPath?: string, skipPreCheck = false): Promise<void> {
+        try {
+            const saveOpenEditors = async () => {
+                for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+                    const view = leaf.view as MarkdownView;
+                    if (view.file?.path === file.path) await view.save();
+                }
+            };
+            await saveOpenEditors();
+            if (!skipPreCheck) {
+                const refresh = async () => {
+                    await saveOpenEditors();
+                    const plugins = (this.app as unknown as { plugins?: { getPlugin?(id: string): unknown } }).plugins;
+                    const chart = plugins?.getPlugin?.('chart-hands') as { [STATIC_CHART_API]?: unknown } | undefined;
+                    return preExportCheck({ markdown: await this.app.vault.cachedRead(file), options: this.settings,
+                        resolveImage: source => this.resolveVaultImageAbsolutePath(source, file), exists: fs.existsSync,
+                        fallbackExists: source => {
+                            const noteDir = path.dirname(path.resolve(path.join(this.getFileSystemAdapter().getBasePath(), file.path)));
+                            try { MarkdownToHwpx.validateImagePath(source, noteDir); } catch { return false; }
+                            return fs.existsSync(source) || fs.existsSync(path.join(noteDir, source));
+                        },
+                        renderer: chart?.[STATIC_CHART_API], inspect: async () => {
+                            const absolute = this.resolveTemplateAbsolutePath(templatePath);
+                            const stat = fs.statSync(absolute);
+                            const cached = this.preExportTemplates.get(absolute);
+                            if (cached && cached.mtime === stat.mtimeMs && cached.size === stat.size) return cached.inspection;
+                            readBoundedPreflightInput(absolute, TEMPLATE_MAX_BYTES);
+                            const inspection = await inspectTemplate(absolute);
+                            const after = fs.statSync(absolute);
+                            if (after.mtimeMs !== stat.mtimeMs || after.size !== stat.size) throw new Error('Template changed during inspection.');
+                            this.preExportTemplates.set(absolute, { mtime: stat.mtimeMs, size: stat.size, inspection });
+                            return inspection;
+                        } });
+                };
+                const facts = await refresh();
+                const decision = preExportDecision(facts);
+                const key = (digest: string) => JSON.stringify([file.path, templatePath, digest]);
+                if (decision.stop && (decision.blocked || !this.preExportRemembered.has(key(decision.digest)))) {
+                    const result = await new Promise<{ proceed: boolean; remember: boolean; digest: string }>(resolve => {
+                        new PreExportModal(this.app, facts, refresh, async switches => {
+                            const changed = switches.filter(switchName => !this.settings[switchName]);
+                            for (const name of changed) this.settings[name] = true;
+                            try { await this.saveSettings(); } catch (error) {
+                                for (const name of changed) this.settings[name] = false;
+                                throw error;
+                            }
+                        }, resolve).open();
+                    });
+                    if (!result.proceed) return;
+                    if (result.remember) this.preExportRemembered.add(key(result.digest));
+                }
+            }
+        } catch (error) {
+            new Notice(L({ ko: `HWPX 내보내기 실패: ${toErrorMessage(error)}`, en: `HWPX export failed: ${toErrorMessage(error)}` }), 10000);
+            return;
+        }
         // duration=0 keeps the notice on screen until we hide() it ourselves,
         // right before the completion/failure notice replaces it.
         const startNotice = new Notice(L({ ko: `HWPX 내보내기 진행 중입니다: ${file.basename}`, en: `Exporting to HWPX: ${file.basename}` }), 0);
@@ -949,7 +1009,7 @@ export default class HWPXExporterPlugin extends Plugin {
                             event.stopPropagation();
                             again.disabled = true;
                             doneNotice.hide();
-                            void this.exportFileWithNotice(reexport.file, reexport.templatePath, reexport.outputPath);
+                            void this.exportFileWithNotice(reexport.file, reexport.templatePath, reexport.outputPath, true);
                         });
                         const doneNotice = new Notice(wrap(doneEl), 15000);
                     } catch (error) {
