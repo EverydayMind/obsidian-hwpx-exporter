@@ -2,6 +2,31 @@ import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import { descendants, NS } from '../template-derive/xml';
 import { BODY_START_MARKER } from '../template-derive/decompositionRecord';
 
+const CONTENT_START_CONTROL = /<hp:ctrl>\s*<hp:(?:newNum|pageHiding)\b[^>]*\/>\s*<\/hp:ctrl>/g;
+
+/**
+ * {{CONTENT}} mode: the template's {{CONTENT}} paragraph stands for the body,
+ * so its page break (the body starts on a new page after a cover) and its
+ * page-number controls (newNum, pageHiding) go to the first body paragraph.
+ */
+export function carryContentParagraphStart(contentParagraph: string, body: string): string {
+  const startTag = /^<hp:p\b[^>]*>/.exec(contentParagraph)?.[0] ?? '';
+  const pageBreak = /\bpageBreak="1"/.test(startTag);
+  const controls = (contentParagraph.match(CONTENT_START_CONTROL) ?? []).join('');
+  const first = /<hp:p\b[^>]*>/.exec(body);
+  if ((!pageBreak && !controls) || !first) return body;
+  let tag = first[0];
+  if (pageBreak) tag = /\bpageBreak="[^"]*"/.test(tag) ? tag.replace(/\bpageBreak="[^"]*"/, 'pageBreak="1"') : tag.replace(/>$/, ' pageBreak="1">');
+  let rest = body.slice(first.index + first[0].length);
+  if (controls) {
+    const run = /^\s*<hp:run\b[^>]*>/.exec(rest);
+    rest = run && !run[0].endsWith('/>')
+      ? rest.slice(0, run[0].length) + controls + rest.slice(run[0].length)
+      : `<hp:run charPrIDRef="0">${controls}</hp:run>` + rest;
+  }
+  return body.slice(0, first.index) + tag + rest;
+}
+
 /** The holding paragraph is in the discarded rule area; only its controls move. */
 export function applyBodyStartControls(section: string, body: string): { body: string; unused: number } {
   if (!section.includes(BODY_START_MARKER)) return { body, unused: 0 };

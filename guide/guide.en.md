@@ -132,3 +132,22 @@ Add `hwpx-template: "[[My template.hwpx]]"` to note frontmatter. **Export curren
 When Verbex decomposes a sample, it chooses the output filenames. English installations use names such as `<name>_text.md` and `<name>_template.hwpx`; older Korean pairs use `_텍스트.md` and `_템플릿.hwpx`. The Markdown links to its template. Export the text unchanged to reproduce the sample, or replace the content while keeping the structure to reuse the formatting.
 
 In a decomposed template, the region from `{{DECOMPOSITION}}` through the last rule table is omitted from exports. Use the explanations above each rule to edit its formatting in Hangul. Fixed regions, including the table of contents, retain the sample's text and must be edited for each new document.
+
+## Bundled public-sector forms
+
+The nine `Public form - <name>.hwpx` templates follow Korean government, public-body and school document forms. Varying text (organization, dates, contacts) comes from note frontmatter; a missing value leaves a blank. The frontmatter keys are Korean, as in the forms.
+
+| Template | Frontmatter | Writing the note |
+|---|---|---|
+| Press release | `기관`, `보도시점`, `배포`, `title`, `부서`, `책임자`, `담당자` | A quote before the body is a `-` subtitle; lists are □ ㅇ - *; `#` headings start an "붙임 1" attachment page |
+| Report | `title`, `date`, `기관` | The body starts on a new page after the cover. A quote before the body is the summary box; `##` chapters Ⅰ., `###` numbered sections, `####` □ items; the paragraph after `<!-- hwpx:style=결론 -->` is the ⇒ conclusion box |
+| Event plan | none | `#` headings start an "붙임 1" attachment page; `##` □ items with ㅇ lists below |
+| Speech | `title`, `행사`, `일시`, `장소`, `기관`, `연설자` | The body starts on a new page after the cover; `##` chapters Ⅰ. |
+| Official letter | `기관`, `수신`, `경유`, `title`, `발신명의`, `기안자`, `검토자`, `결재권자`, `협조자`, `시행`, `date`, `접수`, `우편번호`, `주소`, `홈페이지`, `전화`, `팩스`, `전자우편`, `공개구분` | Numbered lists 1. 가. 1) 가) (1) (가) ① |
+| Public notice | `기관`, `공고번호`, `title`, `date`, `명의` | `##` 1., `###` 가. |
+| School newsletter | `title`, `호수`, `학교`, `연락처`, `date` | `##` ◈, lists ○, quotes ※ |
+| Regulations | none | `#` title, the quote after it is the history line, `##` chapters, `###` articles, numbered lists ① 1. 가. |
+| Application form | `title`, `date`, `신청인`, `수신` | The table's first column holds the item names |
+
+- A non-list paragraph starting with `□ `, `ㅇ `, `○ `, `\- `, `\* ` or `※ ` takes that mark's hanging indent.
+- Quotes after the body has started become ※ notes.

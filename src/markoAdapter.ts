@@ -613,7 +613,7 @@ export class MarkoToPandocAdapter {
                     c: taskPrefix.length > 0 ? [...taskPrefix, ...inlines] : inlines,
                 });
             }
-            return itemBlocks;
+            return this.mergeLeadingOrderedList(item, itemBlocks);
         });
 
         if (token.ordered) {
@@ -625,6 +625,32 @@ export class MarkoToPandocAdapter {
         } else {
             return { t: 'BulletList', c: items };
         }
+    }
+
+    /**
+     * `- 2027. 2. 사업 공고` (a date after the item mark, common in Korean
+     * reports) is, by CommonMark, an item holding only an ordered list that
+     * starts at 2027. The item then had no paragraph of its own, so the written
+     * date vanished from the output (the template's "2)" took its place). When an item's content
+     * starts with an ordered list on the same line, that list's first item joins
+     * the item with its number as text ("2027. 2. 사업 공고").
+     */
+    private mergeLeadingOrderedList(item: MarkedToken, itemBlocks: PandocBlock[]): PandocBlock[] {
+        const first = item.tokens?.[0];
+        const nested = itemBlocks[0];
+        if (!first || first.type !== 'list' || !first.ordered || nested?.t !== 'OrderedList') return itemBlocks;
+        const mark = /^[ \t]*(\d{1,9}[.)])[ \t]/.exec(first.items?.[0]?.raw ?? '')?.[1];
+        // Same line only: the item's first line holds both marks.
+        const firstLine = (item.raw ?? '').split('\n')[0];
+        if (!mark || !new RegExp(`^[ \\t]*(?:[-+*]|\\d{1,9}[.)])[ \\t]+${mark.replace(/[.)]/g, '\\$&')}[ \\t]`).test(firstLine)) return itemBlocks;
+        const [[start, style, delim], nestedItems] = nested.c;
+        const [lead, ...rest] = nestedItems[0];
+        const marked: PandocBlock[] = lead && (lead.t === 'Plain' || lead.t === 'Para')
+            ? [{ t: lead.t, c: [{ t: 'Str', c: mark }, { t: 'Space' }, ...lead.c] }, ...rest]
+            : [{ t: 'Plain', c: [{ t: 'Str', c: mark }] }, ...(lead ? [lead] : []), ...rest];
+        const remaining: PandocBlock[] = nestedItems.length > 1
+            ? [{ t: 'OrderedList', c: [[start + 1, style, delim], nestedItems.slice(1)] }] : [];
+        return [...marked, ...remaining, ...itemBlocks.slice(1)];
     }
 
     private convertCode(token: MarkedToken): PandocBlock {

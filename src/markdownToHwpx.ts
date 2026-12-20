@@ -6,7 +6,7 @@ import { parseVariantMarker } from './template-derive/variantMarkers';
  */
 
 import { TemplateScanner } from './hwpx/templateScanner';
-import { applyBodyStartControls } from './hwpx/bodyStartControls';
+import { applyBodyStartControls, carryContentParagraphStart } from './hwpx/bodyStartControls';
 import { htmlCommentsOnly } from './htmlComments';
 import { StyleRegistry } from './hwpx/styleRegistry';
 import * as fs from 'fs';
@@ -494,6 +494,17 @@ export class MarkdownToHwpx {
      */
     private substituteMetaMarkers(xml: string): string {
         if (!xml.includes('{{META:')) return xml;
+        // The paragraph's saved line layout (<hp:linesegarray>) was measured for the
+        // marker text. A value shorter than a wrapped marker leaves a line starting
+        // past the text end, and Hangul then refuses the file (a two-line
+        // {{META:…}} in a narrow cell, 2026-12-20); Hangul recomputes the layout.
+        const filled = xml.replace(/<hp:p\b[^>]*>(?:(?!<hp:p\b)[\s\S])*?<\/hp:p>/g, (paragraph) => paragraph.includes('{{META:')
+            ? this.substituteMetaText(paragraph).replace(/<hp:linesegarray>[\s\S]*?<\/hp:linesegarray>/g, '')
+            : paragraph);
+        return this.substituteMetaText(filled);
+    }
+
+    private substituteMetaText(xml: string): string {
         return xml.replace(/\{\{META:([^{}|<>]+?)(?:\|format=([^{}<>]*))?\}\}/g, (_match, rawKey: string, rawFormat?: string) => {
             const key = unescapeXml(rawKey).trim();
             const value = this.metaText(key);
@@ -1370,7 +1381,10 @@ export class MarkdownToHwpx {
 
         const start = applyBodyStartControls(this.sectionXmlContent, bodyParts.join('\n'));
         if (start.unused) this.report.add('body_start_controls_unused', L({ ko: '본문이 비어 본문 시작 컨트롤을 붙이지 않음', en: "The body is empty; body-start controls were not attached" }), undefined, start.unused);
-        const body = start.body;
+        // After a kept cover or fixed region, the {{CONTENT}} paragraph's page break and
+        // page-number controls start the body (at the very start they would do nothing).
+        const body = layout && (layout.before || layout.keepFirstParagraph)
+            ? carryContentParagraphStart(layout.content, start.body) : start.body;
         return {
             xmlBody: layout ? [layout.before, body, layout.after].filter(Boolean).join('\n') : body,
             newHeaderXml,
@@ -1385,10 +1399,12 @@ export class MarkdownToHwpx {
      * notices) are kept. On each side, everything from the first to the last
      * paragraph holding a marker is the rule area (rules and their labels) and
      * is dropped, as are blank paragraphs right after it and at the very end.
+     * The {{CONTENT}} paragraph itself is returned for its page break and
+     * page-number controls (carryContentParagraphStart).
      * Returns null without a top-level {{CONTENT}} paragraph (template body
      * dropped, as before).
      */
-    private extractContentLayout(): { before: string; after: string; keepFirstParagraph: boolean } | null {
+    private extractContentLayout(): { before: string; after: string; content: string; keepFirstParagraph: boolean } | null {
         if (!this.sectionXmlContent.includes('{{CONTENT}}')) return null;
         const paragraphs = splitTopLevelParagraphs(this.sectionXmlContent);
         const anchor = paragraphs.findIndex((para) => templatePlainText(para).includes('{{CONTENT}}'));
@@ -1415,6 +1431,7 @@ export class MarkdownToHwpx {
         return {
             before: before.join('\n'),
             after: after.join('\n'),
+            content: paragraphs[anchor],
             keepFirstParagraph: anchor !== 0 && !isRule(first) && !isBlank(first),
         };
     }

@@ -23,9 +23,27 @@ export interface FrontmatterResult {
 export function parseMarkdownStringWithFrontmatter(markdownText: string): FrontmatterResult {
     const parsed = matter(markdownText);
     return {
-        metadata: parsed.data,
+        metadata: keepNumbersAsWritten(parsed.data, parsed.matter ?? ''),
         content: parsed.content,
     };
+}
+
+/**
+ * gray-matter's YAML (js-yaml 3, YAML 1.1) reads `우편번호: 03154` as the octal
+ * number 1644 and `00000` as 0. A top-level plain scalar that became a number
+ * whose text differs from what was written (leading zeros, `1.50`) keeps the
+ * written text: frontmatter values are document text ({{META:…}}).
+ */
+function keepNumbersAsWritten(data: Record<string, unknown>, yamlText: string): Record<string, unknown> {
+    const out = { ...data };
+    for (const line of yamlText.split(/\r?\n/)) {
+        const m = /^([^\s#'"][^:]*?):[ \t]+([^'"[{|>&*!#\s][^#]*?)(?:[ \t]+#.*)?\s*$/.exec(line);
+        if (!m) continue;
+        const [, key, raw] = m;
+        const value = out[key];
+        if (typeof value === 'number' && String(value) !== raw) out[key] = raw;
+    }
+    return out;
 }
 
 /**
