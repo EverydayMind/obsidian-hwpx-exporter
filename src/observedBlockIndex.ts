@@ -40,6 +40,7 @@ export class ObservedBlockRecorder extends SelectionRecorder {
     private readonly outputParagraphs = new OutputParagraphAnchors();
     recordParagraphOutput(fact: SelectionFact, xml: string): void { this.outputParagraphs.record(fact, xml); }
     recordFirstParagraphMerge(original: string, merged: string): void { this.outputParagraphs.recordFirstMerge(original, merged); }
+    recordParagraphRewrite(original: string, rewritten: string): void { this.outputParagraphs.recordRewrite(original, rewritten); }
     finishSectionOutput(xml: string): void { this.outputParagraphs.finish(xml); }
     finishArchiveOutput(bytes: Uint8Array): void { this.outputParagraphs.finishArchive(bytes); }
     outputAnchors(index: ObservedBlockIndex) { return this.outputParagraphs.index(index); }

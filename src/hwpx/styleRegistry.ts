@@ -2,6 +2,7 @@ import { XMLParser } from 'fast-xml-parser';
 import { DOMParser } from '@xmldom/xmldom';
 import { NS, escapeRegex, findMaxAttrValue } from './xmlText';
 import type { StyleInfo, AlignValue } from '../types';
+import type { SpaceBeforeShapes } from './spaceBeforeSpacers';
 
 type ActiveFormats = Set<string>;
 
@@ -25,6 +26,7 @@ export class StyleRegistry {
     private extraParaPrXml = '';
     private extraNumberingXml = '';
     private alignedParaPrCache: Map<string, string> = new Map();
+    private spaceBeforeCache = new Map<string, SpaceBeforeShapes | null>();
     public inlineFormatStyle: Record<string, {
         textColor?: string;
         shadeColor?: string;
@@ -537,6 +539,95 @@ export class StyleRegistry {
         return newParaPrId;
     }
 
+    /**
+     * Space before (`hc:prev`) of a paragraph shape in HWPUNIT (pt × 100).
+     * Hangul reads the HwpUnitChar case; the default branch, and a margin
+     * outside a switch, hold twice the value (DECISIONS 3.10).
+     */
+    public paraPrSpaceBefore(paraPrId: string): number {
+        const xml = this.extractHeaderParaPrXml(paraPrId);
+        if (!xml) return 0;
+        const unitCase = xml.match(/<hp:case\b[^>]*HwpUnitChar[^>]*>([\s\S]*?)<\/hp:case>/)?.[1] ?? '';
+        const fromCase = unitCase.match(/<hc:prev\b[^>]*\bvalue="(-?\d+)"/)?.[1];
+        if (fromCase !== undefined) return Number(fromCase);
+        const doubled = xml.match(/<hc:prev\b[^>]*\bvalue="(-?\d+)"/)?.[1];
+        return doubled === undefined ? 0 : Math.trunc(Number(doubled) / 2);
+    }
+
+    /**
+     * Paragraph shapes that put a paragraph's space before into a blank
+     * paragraph of the same height (SPACE_BEFORE_AS_EMPTY_PARAGRAPH,
+     * DECISIONS 3.13). `main` is the shape without space before; a page break
+     * before moves to `spacer`, the blank paragraph's shape: no spacing, 100%
+     * line spacing (its height is then its character height), no numbering,
+     * kept with the next paragraph. The blank paragraph keeps the paragraph
+     * border, so the space stays inside a box as before (Hangul paints space
+     * before inside the border, DECISIONS 3.12). Hangul joins two adjacent
+     * paragraphs into one box only when both have `connect="1"`, so an
+     * unconnected box gets `connect="1"` on both shapes (`connectsBox`); the
+     * caller uses those only between unconnected neighbours. Null without a
+     * positive space before.
+     */
+    public getSpaceBeforeShapes(paraPrId: string): SpaceBeforeShapes | null {
+        const cached = this.spaceBeforeCache.get(paraPrId);
+        if (cached !== undefined) return cached;
+        const base = this.extractHeaderParaPrXml(paraPrId);
+        const height = this.paraPrSpaceBefore(paraPrId);
+        if (!base || !(height > 0)) {
+            this.spaceBeforeCache.set(paraPrId, null);
+            return null;
+        }
+        const border = base.match(/<hh:border\b[^>]*>/)?.[0] ?? '';
+        const fillId = border.match(/\bborderFillIDRef="([^"]*)"/)?.[1];
+        const fill = fillId ? this.propertyXml('borderFill', fillId, this.headerXmlRaw) : null;
+        const connectsBox = !!fill && borderFillVisible(fill) && !/\bconnect="1"/.test(border);
+        const zero = (xml: string, side: 'prev' | 'next'): string =>
+            xml.replace(new RegExp(`(<hc:${side}\\b[^>]*\\bvalue=")-?\\d+(")`, 'g'), '$10$2');
+        const setAttr = (xml: string, tag: string, name: string, value: string): string =>
+            xml.replace(new RegExp(`(<hh:${tag}\\b[^>]*\\b${name}=")[^"]*(")`, 'g'), `$1${value}$2`);
+        const connect = (xml: string): string => !connectsBox ? xml : xml.replace(/<hh:border\b[^>]*>/g, (tag) =>
+            /\bconnect="/.test(tag) ? tag.replace(/\bconnect="[^"]*"/, 'connect="1"') : tag.replace(/\s*(\/?>)$/, ' connect="1"$1'));
+        const add = (xml: string): string => {
+            this.maxParaPrId++;
+            const id = String(this.maxParaPrId);
+            this.extraParaPrXml += connect(xml).replace(/(<hh:paraPr\b[^>]*\bid=")[^"]+(")/, `$1${id}$2`);
+            return id;
+        };
+        const lineSpacing = /<hh:lineSpacing\b[^>]*?(?:\/>|>[\s\S]*?<\/hh:lineSpacing>)/g;
+        const fullLine = '<hh:lineSpacing type="PERCENT" value="100" unit="HWPUNIT"/>';
+        const main = setAttr(zero(base, 'prev'), 'breakSetting', 'pageBreakBefore', '0');
+        let spacer = zero(zero(base, 'prev'), 'next')
+            .replace(/<hh:heading\b[^>]*?(?:\/>|>[\s\S]*?<\/hh:heading>)/g, '<hh:heading type="NONE" idRef="0" level="0"/>');
+        spacer = /<hh:lineSpacing\b/.test(spacer) ? spacer.replace(lineSpacing, fullLine) : spacer.replace(/<\/hh:margin>/g, `</hh:margin>${fullLine}`);
+        spacer = setAttr(setAttr(spacer, 'paraPr', 'fontLineHeight', '0'), 'breakSetting', 'keepWithNext', '1');
+        const shapes = { main: add(main), spacer: add(spacer), height, connectsBox };
+        this.spaceBeforeCache.set(paraPrId, shapes);
+        return shapes;
+    }
+
+    /** Whether a paragraph shape's border has `connect="1"`: Hangul joins it with a neighbour that has it too. */
+    public paraPrConnected(paraPrId: string): boolean {
+        const xml = this.propertyXml('paraPr', paraPrId, this.headerXmlRaw + this.extraParaPrXml);
+        return /<hh:border\b[^>]*\bconnect="1"/.test(xml ?? '');
+    }
+
+    /** A copy of a character shape with another height (pt × 100). */
+    public getOrCreateSizedCharPr(baseId: string, height: number): string {
+        const key = `${baseId}|height=${height}`;
+        const cached = this.charPrCache.get(key);
+        if (cached !== undefined) return String(cached);
+        const baseXml = this.extractCharPrXml(baseId);
+        if (!baseXml || this.charPrAttrFromXml(baseXml, 'height') === String(height)) return baseId;
+        this.maxCharPrId++;
+        const newId = this.maxCharPrId;
+        this.charPrCache.set(key, newId);
+        const open = baseXml.match(/^<hh:charPr\b([^>]*?)(\/?)>/);
+        const attrs = this.rewriteCharPrAttributes(open?.[1] ?? '', String(newId));
+        const sized = /\bheight="[^"]*"/.test(attrs) ? attrs.replace(/\bheight="[^"]*"/, `height="${height}"`) : `${attrs} height="${height}"`;
+        this.extraCharPrXml += `<hh:charPr${sized}${open?.[2] ?? ''}>` + baseXml.slice(open?.[0].length ?? baseXml.length);
+        return String(newId);
+    }
+
     // ============================================================
     // XML building helpers
     // ============================================================
@@ -586,6 +677,16 @@ export class StyleRegistry {
 }
 
 const INLINE_FORMAT_ORDER = ['bold', 'italic', 'underline', 'strikeout', 'highlight', 'link', 'code', 'math'];
+
+/** A borderFill that draws something: a side line, a fill colour, a gradation or a picture. */
+function borderFillVisible(fillXml: string): boolean {
+    const lines = [...fillXml.matchAll(/<hh:(?:left|right|top|bottom)Border\b[^>]*\btype="([^"]*)"/g)];
+    const brush = fillXml.match(/<hc:fillBrush\b[^>]*>([\s\S]*?)<\/hc:fillBrush>/)?.[1] ?? '';
+    const face = brush.match(/<hc:winBrush\b[^>]*\bfaceColor="([^"]*)"/)?.[1];
+    return lines.some((line) => line[1] !== 'NONE')
+        || (!!face && face.toLowerCase() !== 'none')
+        || /<hc:(?:gradation|imgBrush)\b/.test(brush);
+}
 
 /** Deep-search for all nodes matching a tag name in fast-xml-parser output */
 /** A parsed attribute as text; fast-xml-parser gives strings (numbers if configured). */

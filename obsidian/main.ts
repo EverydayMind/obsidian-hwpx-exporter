@@ -88,6 +88,7 @@ interface HWPXExporterSettings {
     namingPattern: NamingPattern;
     appendSequenceOnConflict: boolean;
     pageBreakBeforeH1: boolean;
+    spaceBeforeAsEmptyParagraph: boolean;
     maxInputFileSizeMb: number;
     maxTemplateFileSizeMb: number;
     maxNestingDepth: number;
@@ -117,6 +118,7 @@ const DEFAULT_SETTINGS: HWPXExporterSettings = {
     namingPattern: '{basename}.hwpx',
     appendSequenceOnConflict: true,
     pageBreakBeforeH1: true,
+    spaceBeforeAsEmptyParagraph: false,
     maxInputFileSizeMb: 50,
     maxTemplateFileSizeMb: 50,
     maxNestingDepth: 20,
@@ -596,6 +598,7 @@ export default class HWPXExporterPlugin extends Plugin {
     private buildConversionConfig(): ConversionConfig {
         const overrides: Record<string, number | boolean> = {
             PAGE_BREAK_BEFORE_H1: this.settings.pageBreakBeforeH1,
+            SPACE_BEFORE_AS_EMPTY_PARAGRAPH: this.settings.spaceBeforeAsEmptyParagraph,
             MAX_INPUT_FILE_SIZE: Math.max(1, this.settings.maxInputFileSizeMb) * 1024 * 1024,
             MAX_TEMPLATE_FILE_SIZE: Math.max(1, this.settings.maxTemplateFileSizeMb) * 1024 * 1024,
             MAX_NESTING_DEPTH: Math.max(1, this.settings.maxNestingDepth),
@@ -1452,6 +1455,11 @@ class HWPXExporterSettingTab extends PluginSettingTab {
                         L({ ko: 'H1 앞에서 쪽 나누기', en: 'Page break before H1' }),
                         L({ ko: '첫 번째 블록이 아닌 H1 제목 앞에서 쪽을 나눕니다.', en: 'Insert page break before H1 when H1 is not the first block.' }),
                         'pageBreakBeforeH1'
+                    ),
+                    toggle(
+                        L({ ko: '문단 위 여백을 빈 문단으로', en: 'Space before as blank paragraphs' }),
+                        L({ ko: '템플릿의 문단 위 여백 대신 같은 높이의 빈 문단을 넣습니다.', en: "Insert a blank paragraph of the same height instead of the template's space before." }),
+                        'spaceBeforeAsEmptyParagraph'
                     ),
                 ],
             },

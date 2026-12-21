@@ -42,6 +42,11 @@ export class ConversionConfig {
     // === Page Break ===
     readonly PAGE_BREAK_BEFORE_H1 = true; // Insert page break before H1 when not first block
 
+    // === Space before as blank paragraphs ===
+    // A body paragraph whose template paragraph shape has space before gets a
+    // blank paragraph of that height in front of it instead (DECISIONS 3.13).
+    readonly SPACE_BEFORE_AS_EMPTY_PARAGRAPH = false;
+
     // === Link Styling ===
     readonly LINK_COLOR = '#0000FF'; // Blue
     readonly LINK_UNDERLINE = true;

@@ -43,6 +43,8 @@ export interface SelectionObserver {
     recordParagraphOutput?(fact: SelectionFact, xml: string): void;
     /** Exact packaging transformation; internal only, never serialized. */
     recordFirstParagraphMerge?(original: string, merged: string): void;
+    /** Exact converter rewrite of one top-level paragraph (space before as a blank paragraph); internal only. */
+    recordParagraphRewrite?(original: string, rewritten: string): void;
     finishSectionOutput?(xml: string): void;
     finishArchiveOutput?(bytes: Uint8Array): void;
 }

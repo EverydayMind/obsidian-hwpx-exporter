@@ -7,6 +7,7 @@ import { parseVariantMarker } from './template-derive/variantMarkers';
 
 import { TemplateScanner } from './hwpx/templateScanner';
 import { applyBodyStartControls, carryContentParagraphStart } from './hwpx/bodyStartControls';
+import { replaceSpaceBeforeWithSpacers } from './hwpx/spaceBeforeSpacers';
 import { htmlCommentsOnly } from './htmlComments';
 import { StyleRegistry } from './hwpx/styleRegistry';
 import * as fs from 'fs';
@@ -1341,6 +1342,8 @@ export class MarkdownToHwpx {
         const layout = this.extractContentLayout();
         // A cover before the body counts as emitted content (e.g. H1 page breaks).
         this.hasEmittedBlock = !!layout && (layout.keepFirstParagraph || layout.before.length > 0);
+        // The first body paragraph merges into the section paragraph and keeps its space before (spaceBeforeSpacers.ts).
+        const mergesIntoSection = !this.hasEmittedBlock;
 
         // Until the first body block, plain quotes take the {{QUOTE:…|lead}} variant (headings don't count).
         let beforeBody = true;
@@ -1369,6 +1372,12 @@ export class MarkdownToHwpx {
                 this.hasEmittedBlock = true;
             }
         });
+        if (this.config.SPACE_BEFORE_AS_EMPTY_PARAGRAPH && bodyParts.length) bodyParts.splice(0, bodyParts.length, replaceSpaceBeforeWithSpacers(bodyParts.join('\n'), {
+            shapes: (id) => this.styles.getSpaceBeforeShapes(id), connected: (id) => this.styles.paraPrConnected(id),
+            sizedCharPr: (id, height) => this.styles.getOrCreateSizedCharPr(id, height), nextParagraphId: () => this.paraIdCounter++,
+            rewritten: (original, rewritten) => this.selectionObserver?.recordParagraphRewrite?.(original, rewritten),
+            kept: (paraXml) => this.report.add('space_before_kept', L({ ko: '테두리 상자가 이웃 상자와 합쳐지지 않도록 문단 위 여백을 빈 문단으로 바꾸지 않음', en: "Space before was kept so that a bordered box does not join its neighbour" }), templatePlainText(paraXml).trim().slice(0, 30) || undefined),
+        }, { keepFirst: mergesIntoSection, before: layout?.before, after: layout?.after }));
         this.report.add(
             'control_chars_removed', L({ ko: 'XML에 넣을 수 없는 제어문자를 지움', en: "Control characters invalid in XML were removed" }), undefined, this.removedControlCharCount
         );

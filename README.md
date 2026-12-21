@@ -43,7 +43,7 @@ Copy `Sample template.hwpx` (`견본 템플릿.hwpx` in Korean), open it in Hang
 
 - **Template folder**: the vault folder whose `.hwpx` files are offered on export.
 - **Output**: same folder as the note or a fixed folder, the file name pattern, and numbering on name conflicts.
-- **Conversion**: page break before H1.
+- **Conversion**: page break before H1, and blank paragraphs in place of the template's space before (off by default).
 - **Rendered block capture**: Mermaid, SVG files, third-party renderers, light theme, raster scale and capture width.
 - **Security limits**: maximum input and template size, nesting depth and image count.
 

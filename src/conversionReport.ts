@@ -25,6 +25,7 @@ export type ConversionWarningCode =
     | 'style_variant_name_invalid'
     | 'style_variant_unsupported'
     | 'control_chars_removed'
+    | 'space_before_kept'
     | 'counter_out_of_range'
     | 'counter_token_split'
     | 'emphasis_literal'

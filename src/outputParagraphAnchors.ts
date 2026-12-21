@@ -52,6 +52,8 @@ export function appliedOutputMarker(fact: SelectionFact): string | null {
 export class OutputParagraphAnchors {
     private readonly candidates = new WeakMap<SelectionFact, { original: string; packaged: string }>();
     private readonly candidateCounts = new Map<string, number>();
+    /** Original paragraph digest → packaged digest of its rewrite; null when two rewrites disagree. */
+    private readonly rewrites = new Map<string, string | null>();
     private firstMerge: { original: string; merged: string } | null = null;
     private pendingMerge: { original: string; merged: string } | null = null;
     private section: Map<string, number | null> | null = null;
@@ -70,6 +72,15 @@ export class OutputParagraphAnchors {
         const packaged = omitTextParagraphLineSegments(sentinel + single).slice(sentinel.length);
         this.candidates.set(fact, { original: hash, packaged: digest(packaged) });
         this.candidateCounts.set(hash, (this.candidateCounts.get(hash) ?? 0) + 1);
+    }
+
+    /** The converter's exact rewrite of an emitted paragraph (a blank paragraph took its space before). */
+    recordRewrite(original: string, rewritten: string): void {
+        if (original.length > MAX_XML_LENGTH || rewritten.length > MAX_XML_LENGTH) return;
+        const key = digest(original.trim());
+        const sentinel = '<hp:p></hp:p>';
+        const packaged = digest(omitTextParagraphLineSegments(sentinel + rewritten.trim()).slice(sentinel.length));
+        this.rewrites.set(key, this.rewrites.has(key) && this.rewrites.get(key) !== packaged ? null : packaged);
     }
 
     /** Only the packer's exact first-body merge can establish this mapping. */
@@ -133,9 +144,10 @@ export class OutputParagraphAnchors {
             if (block.selection.requested.variantState === 'redacted') return [];
             const candidate = this.candidates.get(block.selection);
             if (!candidate || this.candidateCounts.get(candidate.original) !== 1) return [];
+            const rewritten = this.rewrites.get(candidate.original);
             const mapped = this.firstMerge?.original === candidate.original
-                ? this.firstMerge.merged : candidate.packaged;
-            const paragraph = positions.get(mapped);
+                ? this.firstMerge.merged : rewritten !== undefined ? rewritten : candidate.packaged;
+            const paragraph = mapped === null ? undefined : positions.get(mapped);
             // Inside a list that starts in the body, two kinds are body
             // paragraphs of the output: a top-level item (no parent block)
             // rendered through a literal prefix rule (the derived {{-}} rule),
