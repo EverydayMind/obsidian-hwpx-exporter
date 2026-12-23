@@ -2,10 +2,11 @@ import { createHash } from 'crypto';
 import { MarkoToPandocAdapter } from '../src/markoAdapter';
 import { rewriteObsidianImageEmbeds } from '../src/obsidianImageEmbeds';
 import { stripObsidianComments } from '../src/obsidianComments';
-import { scanRenderableBlocks } from '../src/renderableBlocks';
+import { blankRenderableBlocks, scanRenderableBlocks } from '../src/renderableBlocks';
 import type { TemplateInspection } from '../src/templateInspector';
 import { disabledCaptureLanguages } from './captureReport';
 import type { CaptureOptions, CaptureSwitch } from './captureSelection';
+import { chartCaptureSuggestions, inspectChartBlocks, MAX_CHART_BLOCKS, type blockImageApi } from './chartBlocks';
 
 export interface PreExportHost {
     markdown: string;
@@ -15,6 +16,7 @@ export interface PreExportHost {
     /** The converter's own fallback when resolveImage gives nothing: note-folder relative, traversal refused. */
     fallbackExists(source: string): boolean;
     renderer: unknown;
+    blockImageApi?: ReturnType<typeof blockImageApi>;
     inspect(): Promise<TemplateInspection>;
 }
 
@@ -44,22 +46,33 @@ export async function preExportCheck(host: PreExportHost) {
         return !host.fallbackExists(source);
     });
     // The conversion reports skipped rendered blocks with this exact function.
-    const disabled = disabledCaptureLanguages(markdown, host.options);
-    const charts = scanRenderableBlocks(markdown, { languages: ['chart-hands-static'], includeSvgFiles: false }).length;
+    const inspected = host.blockImageApi ? inspectChartBlocks(host.markdown, host.blockImageApi, host.options) : null;
+    const drawable = inspected?.filter(chart => chart.ok);
+    const rest = drawable ? blankRenderableBlocks(markdown, drawable.map(chart => chart.block)) : markdown;
+    const disabled = chartCaptureSuggestions(disabledCaptureLanguages(rest, host.options), inspected, host.options.captureRenderedBlocks);
+    const charts = drawable?.length ?? scanRenderableBlocks(markdown, { languages: ['chart-hands-static'], includeSvgFiles: false }).length;
     const renderer = host.renderer as { protocol?: unknown; version?: unknown; render?: unknown } | null | undefined;
-    const rendererMissing = !renderer || renderer.protocol !== 'chart-hands-static' || renderer.version !== 1 || typeof renderer.render !== 'function';
+    const rendererMissing = !host.blockImageApi
+        && (!renderer || renderer.protocol !== 'chart-hands-static' || renderer.version !== 1 || typeof renderer.render !== 'function');
     let markers: TemplateInspection['unknownMarkers'] = [];
     let inspectionError = '';
     try { markers = (await host.inspect()).unknownMarkers; } catch (error) { inspectionError = error instanceof Error ? error.message : String(error); }
-    return { missing, remote, disabled, charts, rendererMissing, markers, inspectionError };
+    const chartCheck = inspected && {
+        limit: MAX_CHART_BLOCKS,
+        exceeded: inspected.length > MAX_CHART_BLOCKS,
+        staticRefusals: inspected.flatMap(chart => chart.language === 'chart-hands-static' && !chart.ok
+            ? [{ line: chart.line, reason: chart.reason }] : []),
+    };
+    return { missing, remote, disabled, charts, rendererMissing, markers, inspectionError, ...(chartCheck ? { chartCheck } : {}) };
 }
 
 export type PreExportFacts = Awaited<ReturnType<typeof preExportCheck>>;
 export function preExportDecision(facts: PreExportFacts) {
-    const blocked = facts.charts > 0 && (facts.rendererMissing || facts.charts > 10);
+    const blocked = facts.chartCheck ? facts.chartCheck.staticRefusals.length > 0
+        : facts.charts > 0 && (facts.rendererMissing || facts.charts > 10);
     const switches: CaptureSwitch[] = [...new Set(facts.disabled.flatMap(x => x.switches))];
     // Web/data images and a failed template inspection are shown only when something else opens the window.
-    const items = [facts.missing.length ? 'images' : '', facts.disabled.length ? 'capture' : '', facts.markers.length ? 'markers' : '', blocked ? 'charts' : ''].filter(Boolean);
+    const items = [facts.missing.length ? 'images' : '', facts.disabled.length ? 'capture' : '', facts.markers.length ? 'markers' : '', blocked || facts.chartCheck?.exceeded ? 'charts' : ''].filter(Boolean);
     const digest = createHash('sha256').update(JSON.stringify(facts)).digest('hex');
     return { items, stop: items.length > 0, blocked, switches, digest };
 }

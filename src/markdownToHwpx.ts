@@ -28,22 +28,77 @@ import type {
     ImageAssetResolver,
     ImagePathResolver,
 } from './types';
-import { OBJECT_ELEMENT_PATTERN, OBJECT_START_TAG_PATTERN, TEMPLATE_WRAPPER_END, TEMPLATE_WRAPPER_START, decodeTemplateTextRun, encodeTemplateText, escapeXml, findMaxAttrValue, removeOutermostElements, splitTopLevelParagraphs, stripInvalidXmlChars, templatePlainText, templateTextContent, unescapeXml } from './hwpx/xmlText';
+import { OBJECT_ELEMENT_PATTERN, OBJECT_START_TAG_PATTERN, TEMPLATE_WRAPPER_END, TEMPLATE_WRAPPER_START, decodeTemplateTextRun, encodeTemplateText, escapeXml, findMaxAttrValue, removeOutermostElements, splitTopLevelParagraphs, stripInvalidXmlChars, stripVariationSelectors, templatePlainText, templateTextContent, unescapeXml } from './hwpx/xmlText';
 import { ROMAN_ORDINAL, toLatinLetters, toRoman } from './hwpx/ordinals';
 import { boxSeries, BOX_SERIES, isNumberToken } from './hwpx/numberToken';
 import { figureCaption, formatMetaDate, getPlainText, getPrefixComparableText, metaValueToText, removePrefixComparableCharacters } from './hwpx/inlineText';
 import { splitRoleMarkerLines } from './splitRoleMarkerLines';
 import { classifyMetaParagraphs } from './classifyMetaParagraphs';
-import { NUMERIC_CELL, contentColumnWidths } from './hwpx/tableLayout';
-import { extractParagraphStartTag, readTemplate, replaceParagraphAttr, stripTemplateWrapperMarkers, writeHwpxOutput } from './hwpx/packaging';
+import { NUMERIC_CELL, contentColumnWidths, fitColumnWidthsToWords, type CellMeasureInput } from './hwpx/tableLayout';
+import { extractParagraphAttr, extractParagraphStartTag, readTemplate, replaceParagraphAttr, stripTemplateWrapperMarkers, writeHwpxOutput } from './hwpx/packaging';
 import { readImagePixelSize, imageBinaryExtension } from './imageDimensions';
 import { ConversionReportCollector, type ConversionReport } from './conversionReport';
-import { invalidStyleVariantMarkers, normalizeTemplateMarkers, optionFlag, type MarkerOptions } from './templateMarkers';
+import { META_MARKER, invalidStyleVariantMarkers, normalizeTemplateMarkers, optionFlag, type MarkerOptions } from './templateMarkers';
 import { blockRole, spaceKey, spaceMarkerParts } from './contextSpacers';
 import { latexMathToUnicode } from './latexSymbols';
 import { cellSelectionFact, containerSelectionFact, emittedTextObservation, selectionFact, tableSelectionFact, type SelectionFact, type SelectionObserver } from './selectionObservation';
 
 type ActiveFormats = Set<string>;
+
+const SPACED_HEADING_NUMBER = /^(\d{1,2})\.\s+(?=\d{1,2}(?!\d))/;
+const OUTLINE_TITLE = /^(?:\d{1,2}[.)](?!\d)|1(?:\.1){1,2}\.?\s|[Ⅰ-ⅿ]+(?:[.)]|\s)|(?=[IVXLCDM])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})[.)]\s|[가-힣][.)]|제\s*\d+\s*[장절])/;
+
+function headingTitleMarkup(title: string): string {
+    // Keep literal title text out of later template marker processing.
+    return encodeTemplateText(title, []).replace(/[{}[\]]/g, (char) => `&#${char.charCodeAt(0)};`);
+}
+
+function isHtmlCommentBlock(block: PandocBlock): boolean {
+    return block.t === 'RawBlock' && block.c[0] === 'html' && htmlCommentsOnly(block.c[1]);
+}
+
+function hasTitleObject(inlines: PandocInline[]): boolean {
+    return inlines.some((inline) => {
+        switch (inline.t) {
+            case 'Image': case 'Note': case 'Strikeout': case 'Superscript': case 'Subscript':
+                return true;
+            case 'Emph': case 'Strong': case 'Underline': case 'SmallCaps':
+                return hasTitleObject(inline.c);
+            case 'Span': case 'Link': case 'Quoted':
+                return hasTitleObject(inline.c[1]);
+            default:
+                return false;
+        }
+    });
+}
+
+function isBlankTemplateParagraph(para: string): boolean {
+    return templatePlainText(para).trim() === '' && !OBJECT_ELEMENT_PATTERN.test(para);
+}
+
+function findContentLayout(sectionXml: string, inspect = (para: string) => para) {
+    if (!sectionXml.includes('{{CONTENT}}')) return null;
+    const paragraphs = splitTopLevelParagraphs(sectionXml);
+    const inspected = paragraphs.map(inspect);
+    const anchor = inspected.findIndex((para) => templatePlainText(para).includes('{{CONTENT}}'));
+    if (anchor === -1) return null;
+
+    const rules = inspected.map((para) => /\{\{[^{}<>\r\n]{1,40}\}\}/.test(para) ||
+        invalidStyleVariantMarkers(para).length > 0);
+    const keep = (start: number, end: number): string[] => {
+        const firstRule = rules.indexOf(true, start);
+        if (firstRule === -1 || firstRule >= end) return paragraphs.slice(start, end);
+        let resume = rules.lastIndexOf(true, end - 1) + 1;
+        while (resume < end && isBlankTemplateParagraph(inspected[resume])) resume++;
+        return [...paragraphs.slice(start, firstRule), ...paragraphs.slice(resume, end)];
+    };
+    return {
+        first: anchor !== 0 && !rules[0] && !isBlankTemplateParagraph(inspected[0]) ? paragraphs[0] : null,
+        before: anchor === 0 ? [] : keep(1, anchor),
+        after: keep(anchor + 1, paragraphs.length),
+        content: paragraphs[anchor],
+    };
+}
 
 export interface ImageSizeSource {
     displayWidthPx?: number;
@@ -254,6 +309,7 @@ export class MarkdownToHwpx {
     removedControlCharCount = 0;
     /** What this conversion could not express as written (see conversionReport.ts). */
     readonly report = new ConversionReportCollector();
+    private readonly titleHeadingIndex: number;
     private noteName: string | null = null;
     private markerOptions = new Map<string, MarkerOptions>();
     /** Variant chosen by <!-- hwpx:style=… --> (or a callout name) for the block being rendered. */
@@ -303,6 +359,7 @@ export class MarkdownToHwpx {
         }
 
         this.extractMetadata();
+        this.titleHeadingIndex = this.promoteTitleHeading();
         // Template-side {{META:*}} (rule fragments, fixed regions, header/footer)
         // is filled before anything reads the template; note text is untouched.
         this.sectionXmlContent = this.substituteMetaMarkers(this.sectionXmlContent);
@@ -423,6 +480,10 @@ export class MarkdownToHwpx {
             throw error;
         }
         const { xmlBody, newHeaderXml, templateSectionXml, keepFirstParagraph } = converted;
+        const { titleFromHeading } = converter.report;
+        const fillAdditionalSectionTitle = titleFromHeading === undefined ? undefined : (xml: string) =>
+            converter.substituteMetaMarkers(xml, (fragment) => fragment.replace(META_MARKER, (marker: string, key: string) =>
+                unescapeXml(key).trim().toLowerCase() === 'title' ? headingTitleMarkup(titleFromHeading) : marker));
         signal?.throwIfAborted();
 
         await writeHwpxOutput(
@@ -430,7 +491,7 @@ export class MarkdownToHwpx {
             converter.images, converter.title, inputPath,
             templateSectionXml, keepFirstParagraph, signal, selectionObserver?.finishSectionOutput?.bind(selectionObserver),
             selectionObserver?.finishArchiveOutput?.bind(selectionObserver),
-            selectionObserver?.recordFirstParagraphMerge?.bind(selectionObserver)
+            selectionObserver?.recordFirstParagraphMerge?.bind(selectionObserver), fillAdditionalSectionTitle
         );
         return converter.report.toJSON();
     }
@@ -493,35 +554,43 @@ export class MarkdownToHwpx {
      * (`title` falls back to the note name). A missing key becomes empty text
      * and is reported.
      */
-    private substituteMetaMarkers(xml: string): string {
+    private substituteMetaMarkers(xml: string, fill = (fragment: string) => this.substituteMetaText(fragment)): string {
         if (!xml.includes('{{META:')) return xml;
         // The paragraph's saved line layout (<hp:linesegarray>) was measured for the
         // marker text. A value shorter than a wrapped marker leaves a line starting
         // past the text end, and Hangul then refuses the file (a two-line
         // {{META:…}} in a narrow cell, 2026-12-20); Hangul recomputes the layout.
-        const filled = xml.replace(/<hp:p\b[^>]*>(?:(?!<hp:p\b)[\s\S])*?<\/hp:p>/g, (paragraph) => paragraph.includes('{{META:')
-            ? this.substituteMetaText(paragraph).replace(/<hp:linesegarray>[\s\S]*?<\/hp:linesegarray>/g, '')
-            : paragraph);
-        return this.substituteMetaText(filled);
+        const filled = xml.replace(/<hp:p\b[^>]*>(?:(?!<hp:p\b)[\s\S])*?<\/hp:p>/g, (paragraph) => {
+            if (!paragraph.includes('{{META:')) return paragraph;
+            const replacement = fill(paragraph);
+            return replacement === paragraph ? paragraph : replacement.replace(/<hp:linesegarray>[\s\S]*?<\/hp:linesegarray>/g, '');
+        });
+        return fill(filled);
     }
 
-    private substituteMetaText(xml: string): string {
-        return xml.replace(/\{\{META:([^{}|<>]+?)(?:\|format=([^{}<>]*))?\}\}/g, (_match, rawKey: string, rawFormat?: string) => {
+    private substituteMetaText(xml: string, promotedTitle = this.report.titleFromHeading, report: ConversionReportCollector | null = this.report): string {
+        return xml.replace(META_MARKER, (_match, rawKey: string, rawFormat?: string) => {
             const key = unescapeXml(rawKey).trim();
+            if (key.toLowerCase() === 'title' && promotedTitle !== undefined) {
+                return headingTitleMarkup(promotedTitle);
+            }
             const value = this.metaText(key);
             if (value === null) {
-                this.report.add('meta_missing', L({ ko: 'frontmatter에 없는 META 값을 빈칸으로 둠', en: "META values missing from frontmatter were left blank" }), key);
+                report?.add('meta_missing', L({ ko: 'frontmatter에 없는 META 값을 빈칸으로 둠', en: "META values missing from frontmatter were left blank" }), key);
                 return '';
             }
-            return escapeXml(rawFormat ? formatMetaDate(value, unescapeXml(rawFormat)) : value);
+            return escapeXml(stripVariationSelectors(rawFormat ? formatMetaDate(value, unescapeXml(rawFormat)) : value));
         });
     }
 
     private metaText(key: string): string | null {
+        return this.frontmatterText(key) ?? (key.toLowerCase() === 'title' ? this.noteName : null);
+    }
+
+    private frontmatterText(key: string): string | null {
         const meta = this.ast?.meta ?? {};
         const value = meta[key] ?? Object.entries(meta).find(([name]) => name.toLowerCase() === key.toLowerCase())?.[1];
-        if (value) return metaValueToText(value);
-        return key.toLowerCase() === 'title' ? this.noteName : null;
+        return value ? metaValueToText(value) : null;
     }
 
     /** Table variant: the block's <!-- hwpx:style --> or the note's `hwpx-table` frontmatter. */
@@ -540,6 +609,37 @@ export class MarkdownToHwpx {
                 this.title = tObj.c;
             }
         }
+    }
+
+    private promoteTitleHeading(): number {
+        if (this.splitRoleMarkers || !this.sectionXmlContent.includes('{{META:')) return -1;
+        const blocks = this.ast.blocks ?? [];
+        const index = blocks.findIndex((block) => !isHtmlCommentBlock(block));
+        const heading = blocks[index];
+        if (heading?.t !== 'Header' || heading.c[0] !== 1 || hasTitleObject(heading.c[2])) return -1;
+        const title = getPlainText(heading.c[2], true).trim();
+        const spaced = SPACED_HEADING_NUMBER.exec(title);
+        if (!title || (spaced ? Number(spaced[1]) === 1 : OUTLINE_TITLE.test(title))) return -1;
+
+        const explicitTitle = this.frontmatterText('title');
+        const collapseWhitespace = (value: string) => value.trim().replace(/\s+/g, ' ');
+        if (explicitTitle !== null && collapseWhitespace(explicitTitle) !== collapseWhitespace(title)) return -1;
+
+        // Preview the rule area without interpreting META placeholders as style markers.
+        const preview = (xml: string) => this.substituteMetaText(xml, title, null);
+        const layout = findContentLayout(this.sectionXmlContent, (para) => normalizeTemplateMarkers(preview(para)).xml);
+        if (!layout || ![layout.first ?? '', ...layout.before].some((para) => {
+            const body = removeOutermostElements(removeOutermostElements(para, 'hp:header'), 'hp:footer');
+            return [...body.matchAll(META_MARKER)].some((match) => unescapeXml(match[1]).trim().toLowerCase() === 'title');
+        })) return -1;
+        if (blocks.slice(index + 1).some((block) => block.t === 'Header' && block.c[0] === 1)) {
+            const { options } = normalizeTemplateMarkers(preview(this.sectionXmlContent));
+            if (!optionFlag(options.get('{{H1}}')?.pageBreak)) return -1;
+        }
+
+        this.title = title;
+        this.report.titleFromHeading = title;
+        return index;
     }
 
     // ============================================================
@@ -1349,14 +1449,24 @@ export class MarkdownToHwpx {
         let beforeBody = true;
         // Role of the previous top-level block, for {{SPACE:rule:previous}} spacing.
         let previousRole = 'START';
+        // The heading still waiting for what belongs to it: it stays on the page of its content or of its first lower heading.
+        let heading: { level: number; part: number } | null = null;
         blocks.forEach((block, index) => {
-            if (block.t === 'RawBlock' && block.c[0] === 'html' && htmlCommentsOnly(block.c[1])) return;
+            if (isHtmlCommentBlock(block)) return;
+            if (index === this.titleHeadingIndex && block.t === 'Header') {
+                this.selectionObserver?.record(block.c[2], selectionFact({
+                    kind: 'heading', base: 'H1', requestedVariant: null, appliedKey: null,
+                    variantConsidered: false, fallbackSource: 'none', fallbacks: [],
+                }));
+                return;
+            }
             const caption = this.tableCaptionAt(blocks, index);
             const lead = beforeBody && !caption && block.t === 'BlockQuote' && this.leadQuoteVariant;
             if (!lead && block.t !== 'Header') beforeBody = false;
             // Only a top-level paragraph or heading takes a context spacer; its first marker render consumes it.
             this.contextPrevious = !caption && (['Para', 'Plain', 'Header'].includes(block.t) || (block.t === 'Div' && block.c[0][1].includes('hwpx-style'))) ? previousRole : null;
             this.contextRendered = null;
+            const figureCounter = this.figureCounter;
             let xml = caption
                 ? this.withStyleVariant(caption.variant, () => this.observedCaption(caption.source, 'TABLE_CAPTION', 'source',
                     this.renderCaption('TABLE_CAPTION', caption.inlines, ++this.tableCaptionCounter)))
@@ -1367,6 +1477,25 @@ export class MarkdownToHwpx {
             }
             this.contextPrevious = null;
             if (!caption) previousRole = this.contextRendered ?? blockRole(block);
+            const topLevel = this.unwrapStyleBlock(block).block;
+            const level = topLevel.t === 'Header' ? topLevel.c[0] : null;
+            const holdsText = (paragraph: string) => OBJECT_ELEMENT_PATTERN.test(paragraph) || !this.isSemanticallyEmptyParagraph(paragraph);
+            const paragraphs = xml ? splitTopLevelParagraphs(xml) : [];
+            const first = paragraphs.findIndex(holdsText);
+            // A block of blank paragraphs only (`---` without {{HR}}) leaves the heading waiting; a new page ends the wait.
+            if (xml && heading && first >= 0 && (level === null || level > heading.level) && !paragraphs.slice(0, first + 1).some((paragraph) => this.startsPage(paragraph))) {
+                let started = false;
+                for (let part = heading.part; part < bodyParts.length; part++) {
+                    bodyParts[part] = this.keepParagraphsWithNext(bodyParts[part], (paragraph) => (started ||= holdsText(paragraph)));
+                }
+                // The template's blank line before a paragraph stands between the heading and what belongs to it.
+                let reached = false;
+                xml = this.keepParagraphsWithNext(xml, (paragraph) => !(reached ||= holdsText(paragraph)));
+            }
+            if (xml && this.figureCounter > figureCounter && (topLevel.t === 'Para' || topLevel.t === 'Plain') && this.isImageOnly(topLevel.c)) {
+                xml = this.keepParagraphsWithNext(xml, (paragraph) => /<hp:pic\b/.test(paragraph));
+            }
+            if (first >= 0) heading = level === null ? null : { level, part: bodyParts.length };
             if (xml) {
                 bodyParts.push(xml);
                 this.hasEmittedBlock = true;
@@ -1402,6 +1531,33 @@ export class MarkdownToHwpx {
         };
     }
 
+    private startsPage(paragraph: string): boolean {
+        const tag = extractParagraphStartTag(paragraph) ?? '';
+        return extractParagraphAttr(tag, 'pageBreak') === '1'
+            || /\bpageBreakBefore="1"/.test(this.styles.extractHeaderParaPrXml(extractParagraphAttr(tag, 'paraPrIDRef') ?? '') ?? '');
+    }
+
+    private keepParagraphsWithNext(xml: string, keep: (paragraph: string) => boolean): string {
+        let cursor = 0;
+        let result = '';
+        for (const paragraph of splitTopLevelParagraphs(xml)) {
+            const at = xml.indexOf(paragraph, cursor);
+            result += xml.slice(cursor, at);
+            cursor = at + paragraph.length;
+            const tag = keep(paragraph) ? extractParagraphStartTag(paragraph) : null;
+            const shape = tag ? extractParagraphAttr(tag, 'paraPrIDRef') : '';
+            const kept = shape ? this.styles.getOrCreateKeepWithNextParaPr(shape) : shape;
+            if (tag && kept !== shape) {
+                const rewritten = replaceParagraphAttr(tag, 'paraPrIDRef', kept) + paragraph.slice(tag.length);
+                this.selectionObserver?.recordParagraphRewrite?.(paragraph, rewritten);
+                result += rewritten;
+            } else {
+                result += paragraph;
+            }
+        }
+        return result + xml.slice(cursor);
+    }
+
     /**
      * {{CONTENT}} mode: the body goes where the {{CONTENT}} paragraph is, and
      * the template's own top-level paragraphs around it (cover, approval box,
@@ -1414,34 +1570,17 @@ export class MarkdownToHwpx {
      * dropped, as before).
      */
     private extractContentLayout(): { before: string; after: string; content: string; keepFirstParagraph: boolean } | null {
-        if (!this.sectionXmlContent.includes('{{CONTENT}}')) return null;
-        const paragraphs = splitTopLevelParagraphs(this.sectionXmlContent);
-        const anchor = paragraphs.findIndex((para) => templatePlainText(para).includes('{{CONTENT}}'));
-        if (anchor === -1) return null;
-
-        const isRule = (para: string): boolean => /\{\{[^{}<>\r\n]{1,40}\}\}/.test(para) ||
-            invalidStyleVariantMarkers(para).length > 0;
-        const isBlank = (para: string): boolean =>
-            templatePlainText(para).replace(/\u00A0/g, ' ').trim() === '' && !OBJECT_ELEMENT_PATTERN.test(para);
-        const keep = (list: string[]): string[] => {
-            const firstRule = list.findIndex(isRule);
-            let lastRule = -1;
-            list.forEach((para, index) => { if (isRule(para)) lastRule = index; });
-            let resume = lastRule + 1;
-            while (resume < list.length && isBlank(list[resume])) resume++;
-            const fixed = firstRule === -1 ? list : [...list.slice(0, firstRule), ...list.slice(resume)];
-            return fixed.map((para) => this.reassignObjectIds(stripTemplateWrapperMarkers(para)));
-        };
-
-        const before = anchor === 0 ? [] : keep(paragraphs.slice(1, anchor));
-        const after = keep(paragraphs.slice(anchor + 1));
-        while (after.length > 0 && isBlank(after[after.length - 1])) after.pop();
-        const first = paragraphs[0] ?? '';
+        const layout = findContentLayout(this.sectionXmlContent);
+        if (!layout) return null;
+        const prepare = (para: string) => this.reassignObjectIds(stripTemplateWrapperMarkers(para));
+        const before = layout.before.map(prepare);
+        const after = layout.after.map(prepare);
+        while (after.length > 0 && isBlankTemplateParagraph(after[after.length - 1])) after.pop();
         return {
             before: before.join('\n'),
             after: after.join('\n'),
-            content: paragraphs[anchor],
-            keepFirstParagraph: anchor !== 0 && !isRule(first) && !isBlank(first),
+            content: layout.content,
+            keepFirstParagraph: layout.first !== null,
         };
     }
 
@@ -1672,6 +1811,9 @@ export class MarkdownToHwpx {
             const props = this.placeholderStyles[phKey];
             // {{H3|num=%1.%2.%3.}}: %n is the running counter of level n.
             const numFormat = this.markerOptions.get(phMarker)?.num;
+            if (typeof numFormat === 'string' || props.numberingText || this.counterTokens(props.prefix ?? '').length) {
+                inlines = this.omitTypedHeadingNumber(inlines, level);
+            }
             if (typeof numFormat === 'string') {
                 const numberText = numFormat.replace(/%([1-9])/g, (_m, n: string) => String(Number(n) > level ? 0 : this.keyCounters.get(this.ancestorKeys[Number(n)]) ?? 0));
                 inlines = [{ t: 'Str', c: numberText }, { t: 'Space' }, ...inlines];
@@ -1713,6 +1855,28 @@ export class MarkdownToHwpx {
             '0',
             pageBreak
         ));
+    }
+
+    /** The heading without the number its author typed: the rule that renders it writes a running number of its own. */
+    private omitTypedHeadingNumber(inlines: PandocInline[], level: number): PandocInline[] {
+        const text = getPrefixComparableText(inlines, true);
+        // A spaced numeric prefix can be a date, so require the heading's own position.
+        const spaced = SPACED_HEADING_NUMBER.exec(text);
+        if (spaced && this.keyCounters.get(this.ancestorKeys[level]) !== Number(spaced[1])) return inlines;
+        const ordinal = spaced ?? /^(?:\d{1,2}[.)]|\(\d{1,2}\)|[Ⅰ-ⅿ][.)]|(?=[IVX])X{0,3}(?:IX|IV|V?I{0,3})[.)]|[가나다라마바사아자차카타파하][.)]|\([가나다라마바사아자차카타파하]\)|[①-⑳])\s+(?!\s|\d{1,2}\.(?!\d))/.exec(text);
+        // `4.19 …`, `12.25. …` and `Ⅱ 단계` can be names or dates: only the heading's own position is a number.
+        const position = ordinal ? null : /^(?:(\d{1,2}(?:\.\d{1,2}){1,2})\.?|([Ⅰ-Ⅻⅰ-ⅻ]))\s+/.exec(text);
+        if (position) {
+            const numbers = position[1] ? position[1].split('.').map(Number) : [(position[2].charCodeAt(0) - 0x2160) % 16 + 1];
+            const firstLevel = level - numbers.length + 1;
+            if (firstLevel < 1 || numbers.some((number, index) => this.keyCounters.get(this.ancestorKeys[firstLevel + index]) !== number)) return inlines;
+        }
+        const typed = ordinal ?? position;
+        if (!typed) return inlines;
+        const rest = removePrefixComparableCharacters(inlines, typed[0].length, true);
+        if (!stripVariationSelectors(getPlainText(rest, true)).trim()) return inlines;
+        this.report.typedHeadingNumbersOmitted++;
+        return rest;
     }
 
     private handleHeaderStyled(
@@ -1853,8 +2017,15 @@ export class MarkdownToHwpx {
             tableXml = this.replaceTemplateNumberingText(tableXml, props.numberingText, counter);
         }
 
-        const headerText = encodeTemplateText(getPlainText(inlines), []);
-        tableXml = tableXml.split(placeholderMarker).join(headerText);
+        // Links, inline code, math and notes have no plain text here: such a heading is written like a heading paragraph.
+        const plain = inlines.every((inline) => inline.t === 'Str' || inline.t === 'Space');
+        const cell = plain ? null : this.findEnclosingParagraph(tableXml, tableXml.indexOf(placeholderMarker));
+        if (cell) {
+            tableXml = tableXml.slice(0, cell.paraStart)
+                + this.renderPlaceholderParagraphFromTemplate(cell.paraXml, inlines, placeholderMarker, props, counter)
+                + tableXml.slice(cell.paraEnd);
+        }
+        tableXml = tableXml.split(placeholderMarker).join(encodeTemplateText(getPlainText(inlines, true), []));
         // Each H1 (etc.) reuses the same captured template table verbatim, so its
         // <hp:tbl id="..."> collides across multiple headings unless reassigned here too
         // (mirrors the reassignObjectIds() path used for {{CELL_*}} table templates).
@@ -1881,15 +2052,19 @@ export class MarkdownToHwpx {
     // Text block (Para / Plain)
     // ============================================================
 
+    private isImageOnly(inlines: PandocInline[]): boolean {
+        return inlines.some((inline) => inline.t === 'Image') && inlines.every((inline) =>
+            ['Image', 'Space', 'SoftBreak', 'LineBreak'].includes(inline.t)
+            || (inline.t === 'Str' && !stripVariationSelectors(inline.c)));
+    }
+
     private handleTextBlock(content: PandocInline[], basePlaceholderName = 'BODY', asFigure = true, observationTarget: object = content): string {
         // An image-only paragraph: {{FIGURE}} shape and a numbered {{CAPTION}} (plan 3.3).
         if (asFigure && basePlaceholderName === 'BODY' && (this.placeholderStyles['FIGURE'] || this.placeholderStyles['CAPTION'])) {
-            const images = content.filter((inline): inline is InlineImage => inline.t === 'Image');
-            const imageOnly = images.length > 0
-                && content.every((inline) => ['Image', 'Space', 'SoftBreak', 'LineBreak'].includes(inline.t));
-            if (imageOnly) {
+            const image = content.find((inline): inline is InlineImage => inline.t === 'Image');
+            if (image && this.isImageOnly(content)) {
                 const figure = this.handleTextBlock(content, this.placeholderStyles['FIGURE'] ? 'FIGURE' : 'BODY', false, observationTarget);
-                const captionText = figureCaption(images[0]);
+                const captionText = stripVariationSelectors(figureCaption(image)).trim();
                 if (!this.placeholderStyles['CAPTION'] || !captionText) return figure;
                 const caption = this.observedCaption(content, 'CAPTION', 'first_image',
                     this.renderCaption('CAPTION', [{ t: 'Str', c: captionText }], ++this.figureCounter));
@@ -2101,8 +2276,7 @@ export class MarkdownToHwpx {
     }
 
     /** Unwrap only the transparent single-block wrapper made by hwpx:style. */
-    private captionAdjacentBlock(block: PandocBlock | undefined): { block: PandocBlock; variant: string | null } | null {
-        if (!block) return null;
+    private unwrapStyleBlock(block: PandocBlock): { block: PandocBlock; variant: string | null } {
         let current = block;
         let variant: string | null = null;
         while (current.t === 'Div' && current.c[0][1].includes('hwpx-style') &&
@@ -2115,12 +2289,13 @@ export class MarkdownToHwpx {
 
     /** "표: …" / "Table: …" / ": …" right before or after a table, when the template has {{TABLE_CAPTION}}. */
     private tableCaptionAt(blocks: PandocBlock[], index: number): { inlines: PandocInline[]; source: PandocInline[]; variant: string | null } | null {
-        const current = this.captionAdjacentBlock(blocks[index]);
-        if (!current || !this.placeholderStyles['TABLE_CAPTION']) return null;
-        const { block, variant } = current;
+        if (!this.placeholderStyles['TABLE_CAPTION']) return null;
+        const { block, variant } = this.unwrapStyleBlock(blocks[index]);
         if (block.t !== 'Para' && block.t !== 'Plain') return null;
-        if (this.captionAdjacentBlock(blocks[index + 1])?.block.t !== 'Table' &&
-            this.captionAdjacentBlock(blocks[index - 1])?.block.t !== 'Table') return null;
+        const next = blocks[index + 1];
+        const previous = blocks[index - 1];
+        if ((!next || this.unwrapStyleBlock(next).block.t !== 'Table') &&
+            (!previous || this.unwrapStyleBlock(previous).block.t !== 'Table')) return null;
         const text = getPrefixComparableText(block.c);
         const label = /^(?:Table|표)\s*[:：]\s*|^:\s+/.exec(text);
         if (!label) return null;
@@ -2619,7 +2794,43 @@ export class MarkdownToHwpx {
             const firstWidth = all[0][1] as { t: string; c?: number };
             return width.t !== 'ColWidth' || (firstWidth.t === 'ColWidth' && Math.abs((width.c ?? 0) - (firstWidth.c ?? 0)) < 1e-9);
         })) {
-            colWidths = contentColumnWidths(allRows.map(({ row }) => (row as [unknown, unknown[][]])[1]), colCount, totalWidth);
+            const rawRows = allRows.map(({ row }) => (row as [unknown, unknown[][]])[1]);
+            colWidths = contentColumnWidths(rawRows, colCount, totalWidth);
+            const hasMergedCell = rawRows.some((cells) =>
+                cells.some((raw) => {
+                    const cell = raw as [unknown, unknown, number, number, PandocBlock[]];
+                    return Math.max(1, cell[2] ?? 1) > 1 || Math.max(1, cell[3] ?? 1) > 1;
+                })
+            );
+            if (!hasMergedCell && allRows.length > 0) {
+                const measuredRows: CellMeasureInput[][] = allRows.map(({ isHeader }, rowIdx) => {
+                    const cells = rawRows[rowIdx];
+                    const rowMeasures: CellMeasureInput[] = [];
+                    const limit = Math.min(cells.length, colCount);
+                    for (let colIdx = 0; colIdx < limit; colIdx++) {
+                        const cell = cells[colIdx] as [unknown, unknown, number, number, PandocBlock[]];
+                        const cellBlocks = cell[4] ?? [];
+                        const styleText = stripVariationSelectors(cellBlocks.map((blk) => (blk.t === 'Plain' || blk.t === 'Para' ? getPlainText(blk.c) : '')).join(' '));
+                        const measureText = stripVariationSelectors(cellBlocks.map((blk) => (blk.t === 'Plain' || blk.t === 'Para' ? getPlainText(blk.c, true) : '')).join(' '));
+                        // Query without trace or missing-variant reporting so measurements never alter observations or warnings.
+                        const cellStyle = this.resolveCellStyle({
+                            isHeader, rowIdx, headerRowCount, totalBodyRows,
+                            logicalCol: colIdx, colSpan: 1, colCount, text: styleText,
+                        }, undefined, false);
+                        const charPrId = cellStyle?.charPrIDRef ?? '0';
+                        const cm = cellStyle?.cellMargin ?? this.config.CELL_MARGIN_DEFAULT;
+                        const margins = this.styles.paraPrMargins(cellStyle?.paraPrIDRef ?? this.styles.normalParaPrId);
+                        rowMeasures.push({
+                            text: measureText,
+                            metrics: this.styles.charPrMetrics(charPrId),
+                            marginLeft: cm.left + margins.left + Math.max(0, margins.intent),
+                            marginRight: cm.right + margins.right,
+                        });
+                    }
+                    return rowMeasures;
+                });
+                colWidths = fitColumnWidthsToWords(colWidths, measuredRows);
+            }
         }
 
         const rowCount = allRows.length;
@@ -2667,7 +2878,7 @@ export class MarkdownToHwpx {
 
                 const cellStyle = this.resolveCellStyle({
                     isHeader, rowIdx, headerRowCount, totalBodyRows, logicalCol, colSpan, colCount,
-                    text: cellBlocks.map((blk) => (blk.t === 'Plain' || blk.t === 'Para' ? getPlainText(blk.c) : '')).join(' '),
+                    text: stripVariationSelectors(cellBlocks.map((blk) => (blk.t === 'Plain' || blk.t === 'Para' ? getPlainText(blk.c) : '')).join(' ')),
                 }, this.selectionObserver ? { target: cell, cell: {
                     row: rowIdx, col: logicalCol, rowSpan, colSpan, rows: rowCount, cols: colCount, headerRow: isHeader,
                 } } : undefined);
@@ -2784,7 +2995,7 @@ export class MarkdownToHwpx {
     private resolveCellStyle(cell: {
         isHeader: boolean; rowIdx: number; headerRowCount: number; totalBodyRows: number;
         logicalCol: number; colSpan: number; colCount: number; text: string;
-    }, trace?: { target: object; cell: NonNullable<SelectionFact['cell']>; origin?: 'source' | 'generated' }): CellStyle | undefined {
+    }, trace?: { target: object; cell: NonNullable<SelectionFact['cell']>; origin?: 'source' | 'generated' }, reportMissing = true): CellStyle | undefined {
         const bodyRow = cell.rowIdx - cell.headerRowCount;
         const rowType = cell.isHeader ? 'HEADER'
             : bodyRow === 0 ? 'TOP' : bodyRow === cell.totalBodyRows - 1 ? 'BOTTOM' : 'MIDDLE';
@@ -2809,12 +3020,12 @@ export class MarkdownToHwpx {
         for (const key of candidates) {
             if (variant && this.cellStyles[`${key}:${variant}`]) return finish(`${key}:${variant}`);
             if (this.cellStyles[key]) {
-                if (variant) this.variantKey(key, this.cellStyles, variant, 'CELL_');
+                if (variant && reportMissing) this.variantKey(key, this.cellStyles, variant, 'CELL_');
                 return finish(key);
             }
         }
         if (variant && this.cellStyles[`BODY:${variant}`]) return finish(`BODY:${variant}`);
-        if (variant) this.variantKey('BODY', this.cellStyles, variant, 'CELL_');
+        if (variant && reportMissing) this.variantKey('BODY', this.cellStyles, variant, 'CELL_');
         return finish(this.cellStyles['BODY'] ? 'BODY' : null);
     }
 
@@ -3185,8 +3396,9 @@ export class MarkdownToHwpx {
 
     private textRun(rawText: string, charPrId: string, _formats: ActiveFormats): string {
         // Body text enters the XML here; count what escapeXml would silently drop.
-        const text = stripInvalidXmlChars(rawText);
-        this.removedControlCharCount += rawText.length - text.length;
+        const validXmlText = stripInvalidXmlChars(rawText);
+        this.removedControlCharCount += rawText.length - validXmlText.length;
+        const text = stripVariationSelectors(validXmlText);
         if (!text) return '';
         // A raw U+0009 TAB byte inside <hp:t> is not valid HWPML (tabs must be the
         // <hp:tab/> control element); Hangul hangs indefinitely when it encounters

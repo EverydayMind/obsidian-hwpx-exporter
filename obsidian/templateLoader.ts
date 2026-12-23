@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { parseMarkdownStringWithFrontmatter } from '../src/frontmatterParser';
 import { byteDigest } from '../src/template-derive/digest';
 import { DeriveProviderError, userPath } from './deriveProvider';
+import { isHashOrPrefix, sameVersion } from './inputHash';
 
 export const TEMPLATE_MAX_BYTES = 32 * 1024 * 1024;
 export interface TemplateLoaderHost {
@@ -108,9 +109,9 @@ export async function readSelectedTemplate(
     if (bytes.byteLength > TEMPLATE_MAX_BYTES) throw new DeriveProviderError('INVALID_ARGUMENT', 'Template exceeds 32 MiB.');
     const frozen = Uint8Array.from(bytes),
         sha256 = byteDigest(frozen);
-    if (expectedSha256 !== undefined && (typeof expectedSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expectedSha256)))
-        throw new DeriveProviderError('INVALID_ARGUMENT', 'Expected template SHA-256 must be 64 hex digits.');
-    if (expectedSha256 !== undefined && expectedSha256 !== sha256)
+    if (expectedSha256 !== undefined && !isHashOrPrefix(expectedSha256))
+        throw new DeriveProviderError('INVALID_ARGUMENT', 'Expected template SHA-256 must be 12 to 64 hex digits.');
+    if (!sameVersion(expectedSha256, sha256))
         throw new DeriveProviderError('SOURCE_CHANGED', 'Template hash mismatch.');
     const mode = await readTemplateMode(frozen, signal);
     return { path: chosen, bytes: frozen, sha256, derivedMode: mode.derived, dialect: mode.dialect, source };

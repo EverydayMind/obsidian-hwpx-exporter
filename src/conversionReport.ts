@@ -48,12 +48,18 @@ export interface ConversionWarning {
 
 export interface ConversionReport {
     warnings: ConversionWarning[];
+    titleFromHeading?: string;
+    typedHeadingNumbersOmitted?: number;
+    chartPictures?: number;
 }
 
 const MAX_EXAMPLES = 5;
 
 export class ConversionReportCollector {
     private readonly warnings = new Map<ConversionWarningCode, ConversionWarning>();
+    titleFromHeading?: string;
+    typedHeadingNumbersOmitted = 0;
+    chartPictures = 0;
 
     add(code: ConversionWarningCode, message: string, example?: string, count = 1): void {
         if (count <= 0) return;
@@ -69,6 +75,9 @@ export class ConversionReportCollector {
     }
 
     merge(report: ConversionReport): void {
+        this.titleFromHeading = report.titleFromHeading ?? this.titleFromHeading;
+        this.typedHeadingNumbersOmitted += report.typedHeadingNumbersOmitted ?? 0;
+        this.chartPictures += report.chartPictures ?? 0;
         for (const warning of report.warnings) {
             const [first, ...others] = warning.examples;
             this.add(warning.code, warning.message, first, warning.count);
@@ -82,7 +91,12 @@ export class ConversionReportCollector {
     }
 
     toJSON(): ConversionReport {
-        return { warnings: [...this.warnings.values()].map((w) => ({ ...w, examples: [...w.examples] })) };
+        return {
+            warnings: [...this.warnings.values()].map((w) => ({ ...w, examples: [...w.examples] })),
+            ...(this.titleFromHeading === undefined ? {} : { titleFromHeading: this.titleFromHeading }),
+            ...(this.typedHeadingNumbersOmitted > 0 ? { typedHeadingNumbersOmitted: this.typedHeadingNumbersOmitted } : {}),
+            ...(this.chartPictures > 0 ? { chartPictures: this.chartPictures } : {}),
+        };
     }
 }
 

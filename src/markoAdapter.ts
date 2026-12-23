@@ -9,9 +9,10 @@ import { parseVariantMarker } from './template-derive/variantMarkers';
  * by MarkdownToHwpx handlers.
  */
 
-import { Marked, type TokenizerExtension } from 'marked';
+import { Marked, type Tokenizer, type TokenizerExtension } from 'marked';
 import { ConversionReportCollector } from './conversionReport';
 import { INLINE_MATH_PATTERN, latexMathToUnicode } from './latexSymbols';
+import { decodeCapturedBlockAlt } from './renderableBlocks';
 import type {
     PandocAST,
     PandocBlock,
@@ -282,7 +283,16 @@ const LENIENT_EMPHASIS_EXTENSION: TokenizerExtension = {
 
 // A private instance so the global `marked` (and other plugins using it) stays untouched.
 const OBSIDIAN_MARKED = new Marked({ gfm: true, breaks: false })
-    .use({ extensions: [LENIENT_EMPHASIS_EXTENSION, HIGHLIGHT_EXTENSION, FOOTNOTE_REF_EXTENSION, FOOTNOTE_DEF_EXTENSION, MATH_BLOCK_EXTENSION, MATH_INLINE_EXTENSION, WIKILINK_EXTENSION] });
+    .use({
+        extensions: [LENIENT_EMPHASIS_EXTENSION, HIGHLIGHT_EXTENSION, FOOTNOTE_REF_EXTENSION, FOOTNOTE_DEF_EXTENSION, MATH_BLOCK_EXTENSION, MATH_INLINE_EXTENSION, WIKILINK_EXTENSION],
+        tokenizer: {
+            del(this: Tokenizer, src) {
+                const match = /^~~(?=[^\s~])([\s\S]*?[^\s~])~~(?=[^~]|$)/.exec(src);
+                if (!match) return undefined;
+                return { type: 'del', raw: match[0], text: match[1], tokens: this.lexer.inlineTokens(match[1]) };
+            },
+        },
+    });
 
 // ============================================================
 // MarkoToPandocAdapter
@@ -1234,10 +1244,11 @@ export class MarkoToPandocAdapter {
                 return { t: 'Link', c: [['', [], []] as PandocAttr, inlines, [href, title]] };
             }
             case 'image': {
-                const inlines = this.convertRawText(token.text ?? '');
                 const href = (token as unknown as { href?: string }).href ?? '';
                 const title = (token as unknown as { title?: string }).title ?? '';
-                return { t: 'Image', c: [['', [], []] as PandocAttr, inlines, [href, title]] };
+                const capturedAlt = title && title === token.text ? decodeCapturedBlockAlt(href, title) : undefined;
+                const inlines: PandocInline[] = capturedAlt === undefined ? this.convertRawText(token.text ?? '') : [{ t: 'Str', c: capturedAlt }];
+                return { t: 'Image', c: [['', [], []] as PandocAttr, inlines, [href, capturedAlt ?? title]] };
             }
             case 'br': {
                 return { t: 'LineBreak' };

@@ -1,4 +1,5 @@
 import { getLocale, localizer, type Locale } from '../src/locale';
+import type { OnePageText } from './onePageText';
 import type { AssetsDescriptor, ReadAssetResult } from '../contracts/agentinterop/host-capabilities-v1/protocol';
 import { describeAgentAssets, readAgentAsset } from './agentSkills';
 import { inspectDecompositionTemplate } from './decompositionInspection';
@@ -13,10 +14,13 @@ import { parseMarkdownStringWithFrontmatter } from '../src/frontmatterParser';
 import { MarkoToPandocAdapter } from '../src/markoAdapter';
 import { rewriteObsidianImageEmbeds } from '../src/obsidianImageEmbeds';
 import { stripObsidianComments } from '../src/obsidianComments';
-import { scanRenderableBlocks } from '../src/renderableBlocks';
+import { blankRenderableBlocks, scanRenderableBlocks } from '../src/renderableBlocks';
 import { ConversionReportCollector, type ConversionReport } from '../src/conversionReport';
 import type { TemplateInspection } from '../src/templateInspector';
 import { hasUnboundThirdPartyCapture } from './agentCaptureGuard';
+import { chartBlockLocation, MAX_CHART_BLOCKS, plotlyUsesScreenCapture, trialPictures, type InspectedChartBlock, type TrialPictures } from './chartBlocks';
+import { sourceChartTitle } from './chartTitles';
+import { describePageEstimate, mayRunOver, readPageEstimate, type PageEstimate } from './estimatedPages';
 import { captureReport } from './captureReport';
 import { preflightIdentity } from './preflightIdentity';
 import { inspectionFailureReason } from './preflightTemplate';
@@ -28,6 +32,7 @@ import type { ObservedBlockIndex } from '../src/observedBlockIndex';
 import { deriveBundleBytes, deriveBundleInputSchema, previewDerivedExport, readBoundBytes, validatedBundle, validateBundleDialect } from './derivedExport';
 import { conversionFingerprint } from '../src/conversionFingerprint';
 import { loadNoteTemplate, trialTemplate, templateOverrideWarnings } from './templateLoader';
+import { sameVersion, shortHash } from './inputHash';
 import { resolveDecompositionSave, prepareDecompositionSave, assertDecompositionPathsFree, executeDecompositionSave, type PreparedDecompositionFile } from './decompositionSave';
 import { inspectDeriveStructure } from '../src/template-derive/structure';
 
@@ -147,9 +152,13 @@ export interface ExportProviderHost {
     /** Whether an image link of the note resolves to an embeddable Vault file. */
     resolvesImage(source: string, notePath: string): boolean;
     /** Runs the converter with the export settings, without rendered-block capture, writing to an absolute path. */
-    convert(markdown: string, notePath: string, templatePath: string, outputAbsolutePath: string, signal?: AbortSignal, noteIdentity?: { sha256: string; sizeBytes: number }, captureBlockIndex?: boolean): Promise<ConversionReport | { report: ConversionReport; templateSha256: string; inspection?: TemplateInspection; inspectionError?: string; artifactId?: string | null; configDigest?: string; inputDependencies?: InputDependency[] | null; templateAndImageDependencies?: InputDependency[]; selectionSummary?: SelectionSummary; blockIndex?: unknown } | void>;
+    convert(markdown: string, notePath: string, templatePath: string, outputAbsolutePath: string, signal?: AbortSignal, noteIdentity?: { sha256: string; sizeBytes: number }, captureBlockIndex?: boolean, pictures?: TrialPictures): Promise<ConversionReport | { report: ConversionReport; templateSha256: string; inspection?: TemplateInspection; inspectionError?: string; artifactId?: string | null; configDigest?: string; inputDependencies?: InputDependency[] | null; templateAndImageDependencies?: InputDependency[]; selectionSummary?: SelectionSummary; blockIndex?: unknown } | void>;
     /** Markers the template defines or mistypes (src/templateInspector.ts). */
     inspectTemplate?(templatePath: string): Promise<TemplateInspection>;
+    /** Frontmatter field names ({{META:...}}) found in the template's body section. */
+    templateFields?(templatePath: string): Promise<string[]>;
+    /** Text that fits on one page of the template, measured by trial conversions. */
+    onePageText?(templatePath: string): Promise<OnePageText | null>;
     /** Whether a file or folder already exists at this Vault path. */
     exists(vaultPath: string): boolean;
     /** Exports a markdown note to a real .hwpx file in the Vault and returns its relative path. */
@@ -169,6 +178,7 @@ export interface ExportProviderHost {
     readBytesBounded?(vaultPath: string, maxBytes: number): Promise<Uint8Array | null>;
     /** Whether the data-only chart renderer is currently available. */
     staticChartAvailable?(): boolean;
+    chartBlocks?(markdown: string): InspectedChartBlock[] | null;
 }
 
 class ToolError extends Error {
@@ -224,7 +234,7 @@ return [
     {
         name: 'get_export_options',
         title: L({ ko: 'HWPX 내보내기 설정', en: "HWPX export settings" }),
-        description: L({ ko: 'HWPX Exporter의 현재 설정을 돌려준다: 쓸 수 있는 한글 템플릿(.hwpx) 목록, 결과를 저장할 위치와 파일 이름 규칙, 그림 캡처 설정.', en: "Returns the current HWPX Exporter settings: available Hangul templates (.hwpx), output location and file naming rules, and image capture settings." }),
+        description: L({ ko: 'HWPX Exporter의 현재 설정을 돌려준다: 쓸 수 있는 한글 템플릿(.hwpx) 목록과 각 템플릿의 frontmatter 칸 이름, 결과를 저장할 위치와 파일 이름 규칙, 그림 캡처 설정.', en: "Returns the current HWPX Exporter settings: available Hangul templates (.hwpx) with each template's frontmatter fields, output location and file naming rules, and image capture settings." }),
         inputSchema: { type: 'object', additionalProperties: false, properties: {} },
         annotations: { readOnlyHint: true },
         _meta: meta(),
@@ -247,7 +257,7 @@ return [
     {
         name: 'check_export',
         title: L({ ko: 'HWPX 내보내기 점검', en: "Check HWPX export" }),
-        description: L({ ko: 'Markdown 노트를 한글(HWPX)로 내보내면 어떻게 되는지 미리 점검한다. 변환을 시험 실행해 성공 여부를 확인하고, 저장될 경로, 노트 구성(제목·표·목록·코드·그림 수), 찾지 못해 글자로 대체될 그림, 그림으로 캡처될 코드 블록을 알려 준다. Vault에는 파일을 만들지 않는다.', en: "Checks what will happen when a Markdown note is exported to Hangul (HWPX). Runs a trial conversion to check success and reports the output path, note structure (counts of headings, tables, lists, code blocks and images), missing images that will become text, and code blocks to capture as images. Creates no files in the Vault." }),
+        description: L({ ko: 'Markdown 노트를 한글(HWPX)로 내보내면 어떻게 되는지 미리 점검한다. 변환을 시험 실행해 성공 여부를 확인하고, 저장될 경로, 노트 구성(제목·표·목록·코드·그림 수), 찾지 못해 글자로 대체될 그림, 그림으로 캡처될 코드 블록, 예상 쪽수를 알려 준다. Vault에는 파일을 만들지 않는다.', en: "Checks what will happen when a Markdown note is exported to Hangul (HWPX). Runs a trial conversion to check success and reports the output path, note structure (counts of headings, tables, lists, code blocks and images), missing images that will become text, code blocks to capture as images, and the estimated number of pages. Creates no files in the Vault." }),
         inputSchema: {
             type: 'object',
             additionalProperties: false,
@@ -271,8 +281,8 @@ return [
             properties: {
                 path: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: '내보낼 Markdown 노트의 Vault 기준 상대 경로 (예: "노트.md", "100.내용/보고서.md").', en: "Vault-relative path of the Markdown note to export (e.g. \"Note.md\", \"100.Content/Report.md\")." }) },
                 template: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: 'get_export_options로 확인한 템플릿 경로 또는 목록에서 유일한 파일 이름. 생략하면 노트의 hwpx-template, 없으면 목록의 첫 번째 템플릿을 사용한다.', en: "A template path obtained from get_export_options, or a file name unique in the list. If omitted, uses the note's hwpx-template, or the first listed template when none is declared." }) },
-                expected_note_sha256: { type: 'string', minLength: 64, maxLength: 64 },
-                expected_template_sha256: { type: 'string', minLength: 64, maxLength: 64 },
+                expected_note_sha256: { type: 'string', minLength: 12, maxLength: 64 },
+                expected_template_sha256: { type: 'string', minLength: 12, maxLength: 64 },
                 derive_from: deriveBundleInputSchema,
                 outputPath: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: '결과 .hwpx 파일의 Vault 기준 상대 경로. 생략하면 플러그인 설정의 위치/이름 규칙을 따른다.', en: "Vault-relative path of the output .hwpx file. If omitted, follows the location and naming rules in the plugin settings." }) },
             },
@@ -524,7 +534,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 const noteBytes = await host.readBytes(notePath), templateBytes = await (host.readBytesBounded ? host.readBytesBounded(template, 32 * 1024 * 1024) : host.readBytes(template));
                 if (!noteBytes || !templateBytes || templateBytes.byteLength > 32 * 1024 * 1024) throw new ToolError('SOURCE_CHANGED', 'Export inputs are missing or template exceeds byte budget.');
                 inputDependencies = [{ path: notePath, sha256: sha256(noteBytes) }, { path: template, sha256: sha256(templateBytes) }];
-                if (inputDependencies[1].sha256 !== target.template.sha256 || request.args.expected_note_sha256 !== undefined && request.args.expected_note_sha256 !== inputDependencies[0].sha256 || request.args.expected_template_sha256 !== undefined && request.args.expected_template_sha256 !== inputDependencies[1].sha256) throw new ToolError('SOURCE_CHANGED', 'Export input hash changed.');
+                if (inputDependencies[1].sha256 !== target.template.sha256 || !sameVersion(request.args.expected_note_sha256, inputDependencies[0].sha256) || !sameVersion(request.args.expected_template_sha256, inputDependencies[1].sha256)) throw new ToolError('SOURCE_CHANGED', 'Export input hash changed.');
                 const rendered = captureOutputAnchors ? await host.render(notePath, template, ctx.signal, true) : await host.render(notePath, template, ctx.signal); bytes = rendered.bytes; report = rendered.report;
                 if (captureOutputAnchors) {
                     // Anchor evidence is optional: a malformed observation must not
@@ -565,7 +575,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 ],
                 providerInternalWrites,
                 report: {
-                    summary: decomposition ? [L({ ko: '샘플 분해 저장: 텍스트 MD 1개 + 템플릿 HWPX 1개.', en: "Save sample decomposition: one text MD file + one template HWPX file." })] : [L({ ko: `노트 ${notePath}을(를) 템플릿 ${template}로 변환한 새 파일을 만든다.`, en: `Note ${notePath} with template ${template}: create a new converted file.` })],
+                    summary: decomposition ? [L({ ko: '샘플 분해 저장: 텍스트 MD 1개 + 템플릿 HWPX 1개.', en: "Save sample decomposition: one text MD file + one template HWPX file." })] : [L({ ko: `노트 ${notePath}을(를) 템플릿 ${template}로 변환한 새 파일을 만든다.`, en: `Note ${notePath} with template ${template}: create a new converted file.` }), ...(request.tool === 'export_note' && (report?.chartPictures ?? 0) > 0 ? [L({ ko: `차트 ${report?.chartPictures}개를 그림으로 넣는다.`, en: `Chart pictures in the document: ${report?.chartPictures}.` })] : [])],
                     warnings: [...templateWarnings.map((warning) => '- ' + warning.message), ...warningLines(report).slice(0, 20).map((line) => line.slice(0, 300))],
                     ...(derivation ? { derivation: derivation as JsonObject } : {}),
                     ...(derivationHash ? { derivation_sha256: derivationHash } : {}),
@@ -769,9 +779,36 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 fs.rmSync(workDir, { recursive: true, force: true });
             }
         },
-        async get_export_options(): Promise<AgentToolResult> {
+        async get_export_options(_args, signal): Promise<AgentToolResult> {
+            signal?.throwIfAborted();
             const options = host.options();
             const templates = host.templates();
+            const listedTemplates = templates.slice(0, MAX_LISTED);
+            const templateFieldsList: string[][] = [];
+            const onePageValues: (OnePageText | null)[] = [];
+            for (const template of listedTemplates) {
+                signal?.throwIfAborted();
+                let fields: string[] = [];
+                if (host.templateFields) {
+                    try {
+                        const raw = await host.templateFields(template);
+                        signal?.throwIfAborted();
+                        if (Array.isArray(raw)) {
+                            fields = raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+                        }
+                    } catch {
+                        signal?.throwIfAborted();
+                        fields = [];
+                    }
+                }
+                templateFieldsList.push(fields);
+                let value: OnePageText | null = null;
+                if (host.onePageText) {
+                    try { value = await host.onePageText(template); signal?.throwIfAborted(); }
+                    catch { signal?.throwIfAborted(); }
+                }
+                onePageValues.push(value);
+            }
             const capture = !options.captureRenderedBlocks
                 ? L({ ko: '끔', en: "off" })
                 : [
@@ -779,13 +816,47 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     options.captureSvgFiles ? L({ ko: 'SVG 파일', en: "SVG files" }) : '',
                     options.captureThirdPartyRenderers ? L({ ko: `서드파티(${options.thirdPartyLanguages.join(', ')})`, en: `Third-party (${options.thirdPartyLanguages.join(', ')})` }) : '',
                 ].filter(Boolean).join(', ') || L({ ko: '대상 없음', en: "no targets" });
-            const lines = [
-                L({ ko: `템플릿 폴더: ${options.templateFolderPath || '/ (Vault 최상위)'} · 템플릿 ${templates.length}개${templates.length ? '' : ' (이 폴더 바로 아래에 .hwpx가 없어 내보낼 수 없다)'}`, en: `Template folder: ${options.templateFolderPath || "/ (Vault root)"} · Templates: ${templates.length}${templates.length ? '' : " (cannot export: no .hwpx files directly inside this folder)"}` }),
-                ...templates.slice(0, MAX_LISTED).map((template) => `- ${template}`),
-                ...(templates.length > MAX_LISTED ? [L({ ko: `… 템플릿 ${templates.length - MAX_LISTED}개 더 있음`, en: `… Templates: ${templates.length - MAX_LISTED} more` })] : []),
-                L({ ko: `저장 위치: ${options.outputMode === 'fixed_folder' ? `고정 폴더 ${options.fixedOutputFolder}` : '노트와 같은 폴더'} · 파일 이름: ${options.namingPattern} · 같은 이름이 있으면 ${options.appendSequenceOnConflict ? '기본 경로에는 -1, -2를 붙인다. 명시한 outputPath가 이미 있으면 export_note는 거절한다' : 'export_note는 거절한다(outputPath를 다르게 준다)'}`, en: `Output location: ${options.outputMode === 'fixed_folder' ? `fixed folder ${options.fixedOutputFolder}` : "same folder as the note"} · File name: ${options.namingPattern} · On a name conflict: ${options.appendSequenceOnConflict ? "append -1, -2 to the default path. export_note rejects an explicit outputPath that already exists" : "export_note rejects the export (specify a different outputPath)"}` }),
-                L({ ko: `H1 앞 쪽 나눔: ${options.pageBreakBeforeH1 ? '켬' : '끔'} · 그림 캡처: ${capture}`, en: `Page break before H1: ${options.pageBreakBeforeH1 ? "on" : "off"} · Image capture: ${capture}` }),
-            ];
+            const headerLine = L({ ko: `템플릿 폴더: ${options.templateFolderPath || '/ (Vault 최상위)'} · 템플릿 ${templates.length}개${templates.length ? '' : ' (이 폴더 바로 아래에 .hwpx가 없어 내보낼 수 없다)'}`, en: `Template folder: ${options.templateFolderPath || "/ (Vault root)"} · Templates: ${templates.length}${templates.length ? '' : " (cannot export: no .hwpx files directly inside this folder)"}` });
+            const moreLine = L({ ko: `… 템플릿 ${templates.length - MAX_LISTED}개 더 있음`, en: `… Templates: ${templates.length - MAX_LISTED} more` });
+            const fieldsNoteLine = L({
+                ko: 'frontmatter 칸은 노트의 frontmatter에 같은 이름의 키로 값을 적으면 그 자리에 들어간다. 없으면 빈칸이 된다(title만은 노트의 첫 # 제목이나 파일 이름이 들어간다). 값을 모르는 칸은 비워 두고 사용자에게 알린다.',
+                en: "A frontmatter field is filled when the note's frontmatter has a key with the same name; otherwise it stays empty (title falls back to the note's first # heading or the file name). Leave a field empty when you do not know its value, and tell the user.",
+            });
+            const outputLine = L({ ko: `저장 위치: ${options.outputMode === 'fixed_folder' ? `고정 폴더 ${options.fixedOutputFolder}` : '노트와 같은 폴더'} · 파일 이름: ${options.namingPattern} · 같은 이름이 있으면 ${options.appendSequenceOnConflict ? '기본 경로에는 -1, -2를 붙인다. 명시한 outputPath가 이미 있으면 export_note는 거절한다' : 'export_note는 거절한다(outputPath를 다르게 준다)'}`, en: `Output location: ${options.outputMode === 'fixed_folder' ? `fixed folder ${options.fixedOutputFolder}` : "same folder as the note"} · File name: ${options.namingPattern} · On a name conflict: ${options.appendSequenceOnConflict ? "append -1, -2 to the default path. export_note rejects an explicit outputPath that already exists" : "export_note rejects the export (specify a different outputPath)"}` });
+            const optionsLine = L({ ko: `H1 앞 쪽 나눔: ${options.pageBreakBeforeH1 ? '켬' : '끔'} · 그림 캡처: ${capture}`, en: `Page break before H1: ${options.pageBreakBeforeH1 ? "on" : "off"} · Image capture: ${capture}` });
+            const buildLines = (fieldLimit: number, truncated: boolean): string[] => {
+                const templateLines = listedTemplates.map((template, index) => {
+                    const fields = index < fieldLimit ? templateFieldsList[index] : [];
+                    const value = onePageValues[index];
+                    const page = !value ? '' : value.text <= 0 ? L({ ko: ' · 1쪽에 넣을 수 없음', en: ' · does not fit on one page' })
+                        : value.withPicture <= 0 ? L({ ko: ` · 1쪽이면 글 ${value.text}자까지(차트를 넣으면 1쪽을 넘음)`, en: ` · one page: up to ${value.text} words (more than one page with a chart)` })
+                        : L({ ko: ` · 1쪽이면 글 ${value.text}자까지, 차트 하나를 넣으면 ${value.withPicture}자까지`, en: ` · one page: up to ${value.text} words, or ${value.withPicture} with one chart` });
+                    return `- ${template}${page}${fields.length ? L({ ko: ` · frontmatter 칸: ${fields.join(', ')}`, en: ` · frontmatter fields: ${fields.join(', ')}` }) : ''}`;
+                });
+                const anyShown = listedTemplates.some((_template, index) => index < fieldLimit && templateFieldsList[index].length > 0);
+                return [
+                    headerLine,
+                    ...templateLines,
+                    ...(templates.length > MAX_LISTED ? [moreLine] : []),
+                    ...(truncated ? [L({ ko: `칸 이름은 앞 ${fieldLimit}개 템플릿만 적었다.`, en: `Fields are listed for the first ${fieldLimit} templates only.` })] : []),
+                    ...(anyShown ? [fieldsNoteLine] : []),
+                    ...(onePageValues.some(value => value !== null) ? [L({ ko: "요청에 '1쪽'·'한 장'처럼 분량이 있으면 '1쪽이면' 값을 보고 서식을 고르고 초안부터 그 글자 수 안에서 쓴다(제목과 소제목 셋은 뺀 어림). 분량을 정하지 않은 요청이면 이 값을 보지 말고 분량을 줄이지 않는다.", en: 'If the request sets a length such as one page, use the "one page" values to choose the template and write the first draft within that many words (an estimate without the title and three headings). If the request sets no length, ignore these values and do not shorten the note.' })] : []),
+                    outputLine,
+                    optionsLine,
+                ];
+            };
+            const hasAnyFields = templateFieldsList.some((fields) => fields.length > 0);
+            let lines = buildLines(listedTemplates.length, false);
+            if (hasAnyFields && lines.join('\n').length > MAX_RESULT_CHARS) {
+                for (let limit = listedTemplates.length - 1; limit >= 0; limit--) {
+                    const candidate = buildLines(limit, true);
+                    if (candidate.join('\n').length <= MAX_RESULT_CHARS) {
+                        lines = candidate;
+                        break;
+                    }
+                    if (limit === 0) lines = buildLines(0, false);
+                }
+            }
             return {
                 content: [{ type: 'text', text: lines.join('\n') }],
                 structuredContent: {
@@ -808,10 +879,19 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             const templateWarnings = await templateOverrideWarnings(host, notePath, args.template === undefined ? undefined : template, signal);
 
             const options = host.options();
-            const staticCount = scanRenderableBlocks(stripObsidianComments(note.markdown), { languages: ['chart-hands-static'], includeSvgFiles: false }).length;
-            const staticAvailable = host.staticChartAvailable?.() ?? null;
-            const unboundCapture = hasUnboundThirdPartyCapture(note.markdown, options);
-            const agentExportBlocked = unboundCapture || staticCount > 10 || (staticCount > 0 && staticAvailable === false);
+            const chartBlocks = host.chartBlocks?.(note.markdown) ?? null;
+            const stripped = stripObsidianComments(note.markdown);
+            const drawable = chartBlocks?.filter(chart => chart.ok) ?? [];
+            const legacyStatic = chartBlocks ? [] : scanRenderableBlocks(stripped, { languages: ['chart-hands-static'], includeSvgFiles: false });
+            const handledBlocks = chartBlocks?.map(chart => chart.block) ?? legacyStatic;
+            const rest = blankRenderableBlocks(stripped, handledBlocks);
+            const staticCount = chartBlocks?.filter(chart => chart.language === 'chart-hands-static').length ?? legacyStatic.length;
+            const staticAvailable = chartBlocks ? true : host.staticChartAvailable?.() ?? null;
+            const unboundCapture = hasUnboundThirdPartyCapture(chartBlocks ? rest : stripped, options);
+            const plotlyScreen = plotlyUsesScreenCapture(options);
+            const blocksSaving = (chart: InspectedChartBlock) => !chart.ok && (chart.language === 'chart-hands-static' || plotlyScreen);
+            const chartBlocked = chartBlocks ? chartBlocks.some(blocksSaving) : staticCount > 10 || (staticCount > 0 && staticAvailable === false);
+            const agentExportBlocked = unboundCapture || chartBlocked;
             const { content } = parseMarkdownStringWithFrontmatter(note.markdown);
             const shape = shapeOf(new MarkoToPandocAdapter().parse(rewriteObsidianImageEmbeds(content)));
             const remote = shape.images.filter((source) => /^[a-z][a-z0-9+.-]*:/i.test(source));
@@ -821,17 +901,24 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             const kept: string[] = [];
             const thirdParty = new Set(options.thirdPartyLanguages.map((language) => language.trim().toLowerCase()).filter(Boolean));
             const renderCounts = new Map<string, number>();
-            for (const block of scanRenderableBlocks(stripObsidianComments(note.markdown), { languages: new Set(['mermaid', ...thirdParty]), includeSvgFiles: false })) {
+            const languages = new Set(['mermaid', ...thirdParty]);
+            const handledStarts = new Set(handledBlocks.map(block => block.start));
+            const capturable = (language: string) => options.captureRenderedBlocks && (language === 'mermaid'
+                ? options.captureMermaid : thirdParty.has(language) && options.captureThirdPartyRenderers);
+            const screenBlocks = scanRenderableBlocks(stripped, { languages, includeSvgFiles: false })
+                .filter(block => !handledStarts.has(block.start));
+            for (const block of screenBlocks) {
                 renderCounts.set(block.hint, (renderCounts.get(block.hint) ?? 0) + 1);
             }
             for (const [language, count] of renderCounts) {
-                const capturable = language === 'mermaid'
-                    ? options.captureMermaid
-                    : thirdParty.has(language) && options.captureThirdPartyRenderers;
-                if (language === 'mermaid' || thirdParty.has(language)) {
-                    (options.captureRenderedBlocks && capturable ? captured : kept).push(L({ ko: `${language} ${count}개`, en: `${language} ${count}` }));
-                }
+                (capturable(language) ? captured : kept).push(L({ ko: `${language} ${count}개`, en: `${language} ${count}` }));
             }
+            const omitted = screenBlocks.filter(block => capturable(block.hint));
+            const trialBlocks = [
+                ...drawable,
+                ...legacyStatic.map(block => ({ block, width: 1000, height: 600, title: sourceChartTitle('chart-hands-static', block.source) })),
+                ...omitted.map(block => ({ block, width: 1, height: 1 })),
+            ];
 
             // The converter only writes files, so the trial output goes to the OS temp folder and is removed.
             signal?.throwIfAborted();
@@ -845,11 +932,13 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             let inspectedFrozenTemplate = false;
             let identity: ReturnType<typeof preflightIdentity> | null = null;
             let selectionSummary: SelectionSummary | null = null;
+            let pageEstimate: PageEstimate | null = null;
             try {
                 const outputFile = path.join(workDir, 'check.hwpx');
                 const noteIdentity = note.sha256 !== undefined && note.sizeBytes !== undefined
                     ? { sha256: note.sha256, sizeBytes: note.sizeBytes } : undefined;
-                const conversion = await host.convert(note.markdown, notePath, template, outputFile, signal, noteIdentity);
+                const pictures = trialBlocks.length ? trialPictures(stripped, trialBlocks) : undefined;
+                const conversion = await host.convert(note.markdown, notePath, template, outputFile, signal, noteIdentity, undefined, pictures);
                 if (conversion && 'templateSha256' in conversion) {
                     report = conversion.report;
                     usedTemplateSha256 = conversion.templateSha256;
@@ -865,6 +954,8 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     report = conversion ?? undefined;
                 }
                 bytes = fs.statSync(outputFile).size;
+                pageEstimate = await readPageEstimate(outputFile);
+                signal?.throwIfAborted();
             } catch (error) {
                 signal?.throwIfAborted();
                 failure = error instanceof Error ? error.message : String(error);
@@ -872,7 +963,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 fs.rmSync(workDir, { recursive: true, force: true });
             }
             const preflightReport = new ConversionReportCollector();
-            preflightReport.merge(captureReport(note.markdown, options, { failures: [], contractViolation: false }));
+            preflightReport.merge(captureReport(rest, options, { failures: [], contractViolation: false }));
             if (unboundCapture) preflightReport.add('render_capture_unbound', L({ ko: '타사 렌더 입력을 결속할 수 없어 에이전트 저장 준비가 차단됩니다', en: "Agent save preparation is blocked because third-party rendering inputs cannot be bound" }));
             if (report) preflightReport.merge(report);
             report = preflightReport.toJSON();
@@ -890,13 +981,27 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             const headings = shape.headings.map((count, index) => (count ? `H${index + 1} ${count}` : '')).filter(Boolean).join(', ');
             const codeBlocks = [...shape.codeLanguages.values()].reduce((sum, count) => sum + count, 0);
             const outputPath = host.outputPath(notePath);
+            const { titleFromHeading, typedHeadingNumbersOmitted = 0 } = report;
+            const titlePreview = titleFromHeading === undefined ? undefined : [...titleFromHeading].slice(0, 100).join('');
+            const chartNotes = chartBlocks ? [
+                ...(drawable.length ? [L({ ko: `- 저장할 때 차트 ${drawable.length}개를 그린다. 이 점검에서는 그리지 않았다.`,
+                    en: `- Charts to render when saving: ${drawable.length}. This check did not render them.` })] : []),
+                ...chartBlocks.flatMap(chart => {
+                    if (chart.ok) return [];
+                    const location = chartBlockLocation(chart, chart.reason);
+                    return [blocksSaving(chart)
+                        ? L({ ko: `- ${chart.language} ${location}: 저장이 차단된다.`, en: `- ${chart.language} at ${location}: blocks saving.` })
+                        : L({ ko: `- ${chart.language} ${location}: 코드 글자로 남는다.`, en: `- ${chart.language} at ${location}: stays as code.` })];
+                }),
+            ] : [];
             const notes = [
                 ...(inspectionError ? [L({ ko: `- 템플릿을 검사하지 못함: ${inspectionError}`, en: `- Template inspection failed: ${inspectionError}` })] : []),
                 ...templateWarnings.map((warning) => '- ' + warning.message),
                 ...(missing.length ? [L({ ko: `- 그림 ${missing.length}개를 찾지 못했거나 넣을 수 없는 형식이라 글자로 대체된다: ${listed(missing.map((source) => source || '(경로 없음)'))}`, en: `- Images: ${missing.length} missing or in an unsupported format will be replaced with text: ${listed(missing.map((source) => source || "(no path)"))}` })] : []),
                 ...(remote.length ? [L({ ko: `- 원격 그림 ${remote.length}개는 넣지 않고 글자로 대체된다: ${listed(remote)}`, en: `- Remote images: ${remote.length} will be replaced with text instead of embedded: ${listed(remote)}` })] : []),
                 ...(captured.length ? [L({ ko: `- 일반 내보내기에서 그림 캡처를 시도한다(이 점검에서는 캡처와 성공 여부를 확인하지 않았다): ${captured.join(', ')}`, en: `- Normal export will attempt image capture (this check did not capture or verify its success): ${captured.join(', ')}` })] : []),
-                ...(staticCount ? [L({ ko: `- 데이터 전용 차트 ${staticCount}개: 이 점검에서는 렌더링하지 않았다. ${staticAvailable === false ? 'Chart Hands 정적 렌더러가 없어 저장 준비가 차단된다.' : staticCount > 10 ? '10개 제한을 넘어 저장 준비가 차단된다.' : '저장 준비에서 Chart Hands 렌더링과 입력 검증이 필요하다.'}`, en: `- Data-only charts: ${staticCount}: not rendered during this check. ${staticAvailable === false ? "Save preparation is blocked because the Chart Hands static renderer is unavailable." : staticCount > 10 ? "Save preparation is blocked because the limit of 10 was exceeded." : "Save preparation requires Chart Hands rendering and input validation."}` })] : []),
+                ...chartNotes,
+                ...(!chartBlocks && staticCount ? [L({ ko: `- 데이터 전용 차트 ${staticCount}개: 이 점검에서는 렌더링하지 않았다. ${staticAvailable === false ? 'Chart Hands 정적 렌더러가 없어 저장 준비가 차단된다.' : staticCount > 10 ? '10개 제한을 넘어 저장 준비가 차단된다.' : '저장 준비에서 Chart Hands 렌더링과 입력 검증이 필요하다.'}`, en: `- Data-only charts: ${staticCount}: not rendered during this check. ${staticAvailable === false ? "Save preparation is blocked because the Chart Hands static renderer is unavailable." : staticCount > 10 ? "Save preparation is blocked because the limit of 10 was exceeded." : "Save preparation requires Chart Hands rendering and input validation."}` })] : []),
                 ...(kept.length ? [L({ ko: `- 캡처 설정이 꺼져 있어 코드 글자 그대로 들어간다: ${kept.join(', ')}`, en: `- Capture is disabled, so the code will be included as literal text: ${kept.join(', ')}` })] : []),
                 ...(shape.rawHtml ? [L({ ko: `- HTML 블록 ${shape.rawHtml}개: 표(<table>) 외의 HTML은 그대로 변환되지 않을 수 있다`, en: `- HTML blocks: ${shape.rawHtml}: HTML other than tables (<table>) may not be converted as written` })] : []),
                 ...(host.exists(outputPath) ? [L({ ko: '- 이 경로에 이미 파일이 있다. export_note는 덮어쓰지 않으므로 outputPath를 다르게 준다', en: "- A file already exists at this path. export_note never overwrites; specify a different outputPath" })] : []),
@@ -907,25 +1012,48 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     : []),
             ];
             const lines = [
-                L({ ko: '점검만 했습니다. 파일은 아직 만들지 않았습니다. 만들려면 export_note를 호출하세요.', en: 'This was only a check. No file has been created yet. Call export_note to create it.' }),
+                pageEstimate && pageEstimate.fill.length > 1
+                    // "To create it, call export_note" would read as the next step even when the user asked for one page.
+                    ? L({ ko: '점검만 했습니다. 파일은 아직 만들지 않았습니다. 사용자가 분량(예: 한 장, 1쪽)을 정했으면 아래 예상 분량이 그에 맞을 때까지 노트를 고치고, 그다음 export_note를 호출하세요.',
+                        en: 'This was only a check. No file has been created yet. If the user set a length (for example one page), edit the note until the estimated length below meets it, and then call export_note.' })
+                    : pageEstimate && omitted.length === 0 && mayRunOver(pageEstimate)
+                    ? L({ ko: '점검만 했습니다. 파일은 아직 만들지 않았습니다. 사용자가 분량(예: 한 장, 1쪽)을 정했으면 마지막 쪽이 거의 차서 넘칠 수 있으니 노트를 두 줄쯤 더 줄이고, 그다음 export_note를 호출하세요.',
+                        en: 'This was only a check. No file has been created yet. If the user set a length (for example one page), the last page is almost full and may run over, so cut about two more lines from the note, and then call export_note.' })
+                    : L({ ko: '점검만 했습니다. 파일은 아직 만들지 않았습니다. 만들려면 export_note를 호출하세요.', en: 'This was only a check. No file has been created yet. Call export_note to create it.' }),
                 L({ ko: `노트 ${notePath} → 내보내면 ${outputPath} (템플릿 ${template}${loadedTemplate.source === 'default' && templates.length > 1 ? `, 템플릿 ${templates.length}개 중 첫 번째로 시험` : ''})`, en: `Note ${notePath} → export to ${outputPath} (template ${template}${loadedTemplate.source === 'default' && templates.length > 1 ? `, templates: ${templates.length}; testing with the first` : ''})` }),
                 failure
                     ? L({ ko: `변환 시험: 실패 — ${failure}`, en: `Trial conversion: failed — ${failure}` })
                     : L({ ko: `변환 시험: 성공 · HWPX ${bytes.toLocaleString('en-US')}바이트 (Vault에는 아무것도 만들지 않았다)`, en: `Trial conversion: succeeded · HWPX ${bytes.toLocaleString('en-US')} bytes (nothing was created in the Vault)` }),
                 L({ ko: `구성: 제목 ${shape.headings.reduce((sum, count) => sum + count, 0)}${headings ? `(${headings})` : ''} · 문단 ${shape.paragraphs} · 표 ${shape.tables} · 목록 ${shape.lists} · 인용 ${shape.quotes} · 코드 블록 ${codeBlocks} · 그림 ${shape.images.length}`, en: `Structure: headings ${shape.headings.reduce((sum, count) => sum + count, 0)}${headings ? `(${headings})` : ''} · Paragraphs ${shape.paragraphs} · Tables ${shape.tables} · Lists ${shape.lists} · Quotes ${shape.quotes} · Code blocks ${codeBlocks} · Images ${shape.images.length}` }),
+                ...(pageEstimate ? [describePageEstimate(pageEstimate, omitted.length, locale)] : []),
+                ...(titlePreview === undefined ? [] : [L({ ko: `- 노트의 첫 제목을 서식의 제목 칸에 넣고 본문에는 쓰지 않는다: ${titlePreview}`, en: `- The note's first heading fills the template's title box and is not repeated in the body: ${titlePreview}` })]),
+                ...(typedHeadingNumbersOmitted > 0 ? [L({
+                    ko: `- 서식이 제목에 번호를 매기므로, 노트의 제목 ${typedHeadingNumbersOmitted}개 앞에 적은 번호는 빼고 넣는다.`,
+                    en: typedHeadingNumbersOmitted === 1
+                        ? '- The template numbers headings, so the number typed at the start of 1 heading is left out.'
+                        : `- The template numbers headings, so the numbers typed at the start of ${typedHeadingNumbersOmitted} headings are left out.`,
+                })] : []),
                 ...(notes.length ? [L({ ko: '주의:', en: "Cautions:" }), ...notes] : [L({ ko: '주의할 점을 찾지 못했다.', en: "No issues found." })]),
             ];
             return {
                 content: [{ type: 'text', text: lines.join('\n') }],
                 structuredContent: {
                     converts: !failure,
+                    estimatedPages: pageEstimate ? { pages: pageEstimate.fill.length, lastPageFill: Math.round(pageEstimate.fill[pageEstimate.fill.length - 1] * 100) / 100 } : null,
                     agentExportBlocked,
                     staticCharts: { count: staticCount, rendererAvailable: staticAvailable },
-                    noteSha256: note.sha256 ?? null,
-                    templateSha256: usedTemplateSha256,
+                    ...(chartBlocks ? { blocks: chartBlocks.slice(0, MAX_CHART_BLOCKS).map(({ block, ...chart }) => {
+                        if (!chart.ok) return chart;
+                        const { width, height, ...status } = chart;
+                        return status;
+                    }) } : {}),
+                    noteSha256: shortHash(note.sha256),
+                    templateSha256: shortHash(usedTemplateSha256),
                     conversionFingerprint: identity?.conversionFingerprint ?? null,
                     usedInputs: identity?.usedInputs ?? null,
                     selectionSummary,
+                    ...(titleFromHeading === undefined ? {} : { titleFromHeading }),
+                    ...(typedHeadingNumbersOmitted > 0 ? { typedHeadingNumbersOmitted } : {}),
                     outputPath,
                     template,
                     tables: shape.tables,

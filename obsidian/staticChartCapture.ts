@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { scanRenderableBlocks, spliceBlocks } from '../src/renderableBlocks';
 import type { CapturedAsset } from './svgCapture';
+import { sourceChartTitle } from './chartTitles';
 
 export const STATIC_CHART_API = Symbol.for('dev.chart-hands.static-chart-v1');
 type Renderer = { protocol: string; version: number; render(source: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; width: number; height: number }> };
@@ -23,7 +24,7 @@ export async function captureStaticCharts(markdown: string, renderer: Renderer |
             result.width !== 1000 || result.height !== 600) throw new Error('Invalid static chart image.');
         const syntheticPath = `hwpx-static-chart-${randomUUID()}-${index}.png`;
         assets.set(syntheticPath, { bytes: Buffer.from(bytes), ext: 'png', displayWidthPx: result.width, displayHeightPx: result.height, sourceKind: 'img' });
-        replacements.push({ block, syntheticPath });
+        replacements.push({ block: { ...block, alt: sourceChartTitle('chart-hands-static', block.source) }, syntheticPath });
     }
     const spliced = spliceBlocks(markdown, replacements);
     if (spliced.inserted.length !== assets.size || spliced.inserted.some(item => !assets.has(item.syntheticPath))) throw new Error('Static chart image mapping failed.');

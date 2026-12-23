@@ -5,6 +5,12 @@ import type { StyleInfo, AlignValue } from '../types';
 import type { SpaceBeforeShapes } from './spaceBeforeSpacers';
 
 type ActiveFormats = Set<string>;
+type ParaPrMargins = Readonly<{ prev: number; left: number; right: number; intent: number }>;
+
+/** Korean fonts whose files draw `·` and curly quotes as wide as a Hangul syllable. */
+const WIDE_MARK_FONT = /^(?:HY|휴먼|한양|양재|Y[jJ] |MD)|안상수|^(?:바탕|돋움|굴림|궁서)체$|^(?:Batang|Dotum|Gulim|Gungsuh)Che$/;
+/** Fonts whose letters, digits and marks all have one width (0.5 to 0.6 em). */
+const FIXED_PITCH_FONT = /^(?:바탕|돋움|굴림|궁서)체$|^(?:Batang|Dotum|Gulim|Gungsuh)Che$|Courier|Consol|Cascadia|Coding|Mono(?![a-z])/;
 
 /** Owns header property definitions, derived styles, caches and id allocation. */
 export class StyleRegistry {
@@ -20,13 +26,16 @@ export class StyleRegistry {
     private observedStyleCache = new Map<string, { bold: boolean; italic: boolean; height: number | null; color: string | null; fonts: Record<string, string>; ratio: Record<string, number>; spacing: Record<string, number> } | null>();
     private observedFontCache: Map<string, string | null> | null = null;
     private observedScriptCache = new Map<string, 'normal' | 'superscript' | 'subscript' | 'unknown'>();
+    private charPrMetricsCache = new Map<string, { height: number; hangulRatio: number; latinRatio: number; hangulSpacing: number; latinSpacing: number; wideMarks: boolean; fixedPitch: boolean }>();
     private ambiguousCharPrIds = false;
     public readonly headerXmlRaw: string;
     private extraCharPrXml = '';
     private extraParaPrXml = '';
     private extraNumberingXml = '';
     private alignedParaPrCache: Map<string, string> = new Map();
+    private paraPrMarginsCache = new Map<string, ParaPrMargins>();
     private spaceBeforeCache = new Map<string, SpaceBeforeShapes | null>();
+    private keepWithNextCache = new Map<string, string>();
     public inlineFormatStyle: Record<string, {
         textColor?: string;
         shadeColor?: string;
@@ -270,6 +279,70 @@ export class StyleRegistry {
         return result;
     }
 
+    private parseCharPrMetricsXml(xml: string): { height: number | null; ratio: Record<string, number>; spacing: Record<string, number> } {
+        const rawHeight = this.charPrAttrFromXml(xml, 'height');
+        const height = rawHeight && /^\d+$/.test(rawHeight) ? Number(rawHeight) : null;
+        const ratio: Record<string, number> = {};
+        const spacing: Record<string, number> = {};
+        const ratioXml = xml.match(/<hh:ratio\b[^>]*\/?>/)?.[0] ?? '';
+        const spacingXml = xml.match(/<hh:spacing\b[^>]*\/?>/)?.[0] ?? '';
+        for (const language of ['hangul', 'latin', 'hanja', 'japanese', 'other', 'symbol', 'user']) {
+            for (const [source, target] of [[ratioXml, ratio], [spacingXml, spacing]] as const) {
+                const match = source.match(new RegExp(`\\b${language}="([-+]?\\d+(?:\\.\\d+)?)"`));
+                if (match && Number.isFinite(Number(match[1]))) target[language] = Number(match[1]);
+            }
+        }
+        return { height, ratio, spacing };
+    }
+
+    /** Font height, width ratios and letter spacing for table column width estimates. */
+    public charPrMetrics(charPrId: string): {
+        height: number;
+        hangulRatio: number;
+        latinRatio: number;
+        hangulSpacing: number;
+        latinSpacing: number;
+        wideMarks: boolean;
+        fixedPitch: boolean;
+    } {
+        const cached = this.charPrMetricsCache.get(charPrId);
+        if (cached) return cached;
+        const xml = this.extractCharPrXml(charPrId);
+        const parsed = xml ? this.parseCharPrMetricsXml(xml) : null;
+        // Hangul takes `·` and curly quotes from the Latin font.
+        const latinFont = this.fontNames().get(`latin/${xml?.match(/<hh:fontRef\b[^>]*\blatin="(\d+)"/)?.[1]}`) ?? '';
+        const metrics = {
+            height: parsed?.height && parsed.height > 0 ? parsed.height : 1000,
+            hangulRatio: parsed?.ratio.hangul ?? 100,
+            latinRatio: parsed?.ratio.latin ?? 100,
+            hangulSpacing: parsed?.spacing.hangul ?? 0,
+            latinSpacing: parsed?.spacing.latin ?? 0,
+            wideMarks: WIDE_MARK_FONT.test(latinFont),
+            fixedPitch: FIXED_PITCH_FONT.test(latinFont),
+        };
+        if (xml) this.charPrMetricsCache.set(charPrId, metrics);
+        return metrics;
+    }
+
+    /** Font names by `language/id`; an id defined twice is ambiguous and reads as null. */
+    private fontNames(): Map<string, string | null> {
+        if (!this.observedFontCache) {
+            const fonts = new Map<string, string | null>();
+            for (const face of findAll(this.headerXmlObj, 'hh:fontface')) {
+                const language = attrText(face, '@_lang', '').toLowerCase();
+                for (const font of findAll(face, 'hh:font')) {
+                    const key = attrText(font, '@_id', ''), name = attrText(font, '@_face', '').normalize('NFC').trim();
+                    if (language && /^\d+$/.test(key)) {
+                        const index = `${language}/${key}`;
+                        fonts.set(index, fonts.has(index) ? null : name || null);
+                    }
+                }
+            }
+            this.observedFontCache = fonts;
+        }
+        return this.observedFontCache;
+    }
+
     /** Returns true only for a measured difference; different IDs alone prove nothing. */
     public observedCharStyleDifference(left: string, right: string): boolean | null {
         if (this.ambiguousCharPrIds) return null;
@@ -277,36 +350,15 @@ export class StyleRegistry {
             if (this.observedStyleCache.has(id)) return this.observedStyleCache.get(id) ?? null;
             const xml = this.extractCharPrXml(id);
             if (!xml) { this.observedStyleCache.set(id, null); return null; }
-            if (!this.observedFontCache) {
-                const fonts = new Map<string, string | null>();
-                for (const face of findAll(this.headerXmlObj, 'hh:fontface')) {
-                    const language = attrText(face, '@_lang', '').toLowerCase();
-                    for (const font of findAll(face, 'hh:font')) {
-                        const key = attrText(font, '@_id', ''), name = attrText(font, '@_face', '').normalize('NFC').trim();
-                        if (language && /^\d+$/.test(key)) {
-                            const index = `${language}/${key}`;
-                            fonts.set(index, fonts.has(index) ? null : name || null);
-                        }
-                    }
-                }
-                this.observedFontCache = fonts;
-            }
-            const rawHeight = this.charPrAttrFromXml(xml, 'height');
-            const height = rawHeight && /^\d+$/.test(rawHeight) ? Number(rawHeight) : null;
+            const { height, ratio, spacing } = this.parseCharPrMetricsXml(xml);
             const rawColor = this.charPrAttrFromXml(xml, 'textColor');
             const color = rawColor && /^#[a-f0-9]{6}$/i.test(rawColor) ? rawColor.toUpperCase() : null;
             const ref = xml.match(/<hh:fontRef\b[^>]*\/?>/)?.[0] ?? '';
-            const fonts: Record<string, string> = {}, ratio: Record<string, number> = {}, spacing: Record<string, number> = {};
-            const ratioXml = xml.match(/<hh:ratio\b[^>]*\/?>/)?.[0] ?? '';
-            const spacingXml = xml.match(/<hh:spacing\b[^>]*\/?>/)?.[0] ?? '';
+            const fonts: Record<string, string> = {};
             for (const language of ['hangul', 'latin', 'hanja', 'japanese', 'other', 'symbol', 'user']) {
                 const idMatch = ref.match(new RegExp(`\\b${language}="(\\d+)"`));
-                const name = idMatch ? this.observedFontCache.get(`${language}/${idMatch[1]}`) : undefined;
+                const name = idMatch ? this.fontNames().get(`${language}/${idMatch[1]}`) : undefined;
                 if (name) fonts[language] = name;
-                for (const [source, target] of [[ratioXml, ratio], [spacingXml, spacing]] as const) {
-                    const match = source.match(new RegExp(`\\b${language}="([-+]?\\d+(?:\\.\\d+)?)"`));
-                    if (match && Number.isFinite(Number(match[1]))) target[language] = Number(match[1]);
-                }
             }
             const value = { bold: /<hh:bold\b/.test(xml), italic: /<hh:italic\b/.test(xml), height, color, fonts, ratio, spacing };
             this.observedStyleCache.set(id, value);
@@ -540,18 +592,28 @@ export class StyleRegistry {
     }
 
     /**
-     * Space before (`hc:prev`) of a paragraph shape in HWPUNIT (pt × 100).
+     * Paragraph margins in HWPUNIT (pt × 100).
      * Hangul reads the HwpUnitChar case; the default branch, and a margin
      * outside a switch, hold twice the value (DECISIONS 3.10).
      */
-    public paraPrSpaceBefore(paraPrId: string): number {
-        const xml = this.extractHeaderParaPrXml(paraPrId);
-        if (!xml) return 0;
+    public paraPrMargins(paraPrId: string): ParaPrMargins {
+        const cached = this.paraPrMarginsCache.get(paraPrId);
+        if (cached) return cached;
+        const xml = this.extractHeaderParaPrXml(paraPrId) ?? '';
         const unitCase = xml.match(/<hp:case\b[^>]*HwpUnitChar[^>]*>([\s\S]*?)<\/hp:case>/)?.[1] ?? '';
-        const fromCase = unitCase.match(/<hc:prev\b[^>]*\bvalue="(-?\d+)"/)?.[1];
-        if (fromCase !== undefined) return Number(fromCase);
-        const doubled = xml.match(/<hc:prev\b[^>]*\bvalue="(-?\d+)"/)?.[1];
-        return doubled === undefined ? 0 : Math.trunc(Number(doubled) / 2);
+        const defaultMargins = xml.replace(/<hp:case\b[^>]*>[\s\S]*?<\/hp:case>/g, '');
+        const read = (side: keyof ParaPrMargins): number => {
+            const value = new RegExp(`<hc:${side}\\b[^>]*\\bvalue="(-?\\d+)"`);
+            const fromCase = unitCase.match(value)?.[1];
+            return fromCase === undefined ? Math.trunc(Number(defaultMargins.match(value)?.[1] ?? 0) / 2) : Number(fromCase);
+        };
+        const margins = { prev: read('prev'), left: read('left'), right: read('right'), intent: read('intent') };
+        if (xml) this.paraPrMarginsCache.set(paraPrId, margins);
+        return margins;
+    }
+
+    public paraPrSpaceBefore(paraPrId: string): number {
+        return this.paraPrMargins(paraPrId).prev;
     }
 
     /**
@@ -603,6 +665,27 @@ export class StyleRegistry {
         const shapes = { main: add(main), spacer: add(spacer), height, connectsBox };
         this.spaceBeforeCache.set(paraPrId, shapes);
         return shapes;
+    }
+
+    public getOrCreateKeepWithNextParaPr(paraPrId: string): string {
+        const cached = this.keepWithNextCache.get(paraPrId);
+        if (cached !== undefined) return cached;
+        const base = this.extractHeaderParaPrXml(paraPrId);
+        if (!base) return paraPrId;
+        const breakSetting = /<hh:breakSetting\b[^>]*>/g;
+        const updated = base.replace(breakSetting, (tag) => /\bkeepWithNext=/.test(tag)
+            ? tag.replace(/\bkeepWithNext="[^"]*"/, 'keepWithNext="1"')
+            : tag.replace(/\s*(\/?>)$/, ' keepWithNext="1"$1'));
+        const withKeep = breakSetting.test(base) ? updated : base.replace(
+            /<hh:(?:margin|lineSpacing|border)\b|<hp:switch\b|<\/hh:paraPr>/,
+            '<hh:breakSetting keepWithNext="1"/>$&'
+        );
+        const id = withKeep === base ? paraPrId : String(++this.maxParaPrId);
+        if (id !== paraPrId) {
+            this.extraParaPrXml += withKeep.replace(/(<hh:paraPr\b[^>]*\bid=")[^"]+("[^>]*>)/, `$1${id}$2`);
+        }
+        this.keepWithNextCache.set(paraPrId, id);
+        return id;
     }
 
     /** Whether a paragraph shape's border has `connect="1"`: Hangul joins it with a neighbour that has it too. */

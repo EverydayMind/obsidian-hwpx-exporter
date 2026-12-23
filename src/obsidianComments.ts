@@ -8,9 +8,11 @@
  * convention used by rewriteObsidianImageEmbeds. Lines left blank by a removed
  * comment are dropped so a comment block does not split a paragraph.
  */
-export function stripObsidianComments(markdown: string): string {
+export function stripObsidianComments(markdown: string): string;
+export function stripObsidianComments(markdown: string, options: { keepLineCount: true }): (string | undefined)[];
+export function stripObsidianComments(markdown: string, options?: { keepLineCount: true }): string | (string | undefined)[] {
     if (!markdown.includes('%%')) {
-        return markdown;
+        return options ? markdown.split('\n') : markdown;
     }
 
     const REMOVED = '\u0000';
@@ -18,6 +20,21 @@ export function stripObsidianComments(markdown: string): string {
     let index = 0;
     let atLineStart = true;
     let fence: { marker: string; length: number } | null = null;
+    const origins: number[] = [];
+    let sourceLine = 0;
+    let outputLine = 0;
+    const append = (value: string, visible = true): void => {
+        out += value;
+        if (!options) return;
+        for (const part of value.split(/(?<=\n)/)) {
+            if (visible && part.trim() && origins[outputLine] === undefined) origins[outputLine] = sourceLine;
+            if (part.endsWith('\n')) {
+                origins[outputLine] ??= sourceLine;
+                outputLine++;
+                sourceLine++;
+            }
+        }
+    };
 
     while (index < markdown.length) {
         if (atLineStart) {
@@ -33,7 +50,7 @@ export function stripObsidianComments(markdown: string): string {
                         fence = null;
                     }
                 }
-                out += markdown.slice(index, Math.min(lineEnd + 1, markdown.length));
+                append(markdown.slice(index, Math.min(lineEnd + 1, markdown.length)));
                 index = lineEnd + 1;
                 continue;
             }
@@ -48,10 +65,10 @@ export function stripObsidianComments(markdown: string): string {
             // A code span cannot cross a blank line.
             const blankLine = markdown.slice(runEnd, closeIndex).search(/\n[ \t]*\n/);
             if (closeIndex >= 0 && blankLine < 0) {
-                out += markdown.slice(index, closeIndex + delimiter.length);
+                append(markdown.slice(index, closeIndex + delimiter.length));
                 index = closeIndex + delimiter.length;
             } else {
-                out += delimiter;
+                append(delimiter);
                 index = runEnd;
             }
             atLineStart = false;
@@ -67,22 +84,32 @@ export function stripObsidianComments(markdown: string): string {
             if (out.length === 0 || /[ \t\n\u0000]$/.test(out)) {
                 while (markdown[resume] === ' ' || markdown[resume] === '\t') resume++;
             }
-            out += REMOVED;
+            append(REMOVED, false);
+            if (options) sourceLine += countNewlines(markdown.slice(index, resume));
             index = resume;
             atLineStart = false;
             continue;
         }
 
-        out += ch;
+        append(ch);
         atLineStart = ch === '\n';
         index++;
     }
 
-    return out
-        .split('\n')
-        .filter((line) => !(line.includes(REMOVED) && line.split(REMOVED).join('').trim() === ''))
-        .join('\n')
-        .split(REMOVED).join('');
+    const unpadded: string[] = [];
+    // Undefined entries preserve source lines without inserting Markdown paragraph breaks.
+    const padded = options ? Array<string | undefined>(sourceLine + 1).fill(undefined) : [];
+    for (const [lineIndex, line] of out.split('\n').entries()) {
+        const clean = line.split(REMOVED).join('');
+        if (line.includes(REMOVED) && !clean.trim()) continue;
+        if (options) padded[origins[lineIndex] ?? sourceLine] = clean;
+        else unpadded.push(clean);
+    }
+    return options ? padded : unpadded.join('\n');
+}
+
+function countNewlines(text: string): number {
+    return (text.match(/\n/g) ?? []).length;
 }
 
 function indexOfOrEnd(text: string, search: string, from: number): number {

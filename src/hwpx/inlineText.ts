@@ -43,16 +43,22 @@ export function formatMetaDate(value: string, format: string): string {
 }
 
 
-export function getPlainText(inlines: PandocInline[]): string {
+export function getPlainText(inlines: PandocInline[], includeLiteralInlines = false): string {
     if (!Array.isArray(inlines)) return '';
     return inlines.map((item) => {
         if (item.t === 'Str') return item.c;
         if (item.t === 'Math') return item.c[1];
         if (item.t === 'Space') return ' ';
-        if (['Strong', 'Emph', 'Strikeout', 'Underline', 'Superscript', 'Subscript'].includes(item.t)) {
-            return getPlainText((item as { c: PandocInline[] }).c);
+        if (includeLiteralInlines) {
+            if (item.t === 'Code') return item.c[1];
+            if (item.t === 'Link' || item.t === 'Quoted') return getPlainText(item.c[1], true);
+            if (item.t === 'SmallCaps') return getPlainText(item.c, true);
+            if (item.t === 'SoftBreak' || item.t === 'LineBreak') return ' ';
         }
-        if (item.t === 'Span') return getPlainText(item.c[1]);
+        if (['Strong', 'Emph', 'Strikeout', 'Underline', 'Superscript', 'Subscript'].includes(item.t)) {
+            return getPlainText((item as { c: PandocInline[] }).c, includeLiteralInlines);
+        }
+        if (item.t === 'Span') return getPlainText(item.c[1], includeLiteralInlines);
         return '';
     }).join('');
 }

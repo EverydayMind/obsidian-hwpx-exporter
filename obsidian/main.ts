@@ -40,6 +40,8 @@ import { ConversionConfig } from '../src/config';
 import { ConversionReportCollector, summarizeReport, type ConversionReport } from '../src/conversionReport';
 import { captureReport, disabledCaptureLanguages, summarizeDisabledCaptureLanguages, type DisabledCapture, type CaptureFailure } from './captureReport';
 import { inspectTemplate, type TemplateInspection } from '../src/templateInspector';
+import { TemplateFieldsCache, TemplateFileCache } from './templateFieldsCache';
+import { measureOnePageText } from './onePageText';
 import { stripObsidianComments } from '../src/obsidianComments';
 import {
     isSupportedEmbeddedImagePath,
@@ -49,6 +51,8 @@ import { findAvailableOutputPath } from './outputPath';
 import { captureRenderableBlocks } from './svgCapture';
 import { hasUnboundThirdPartyCapture } from './agentCaptureGuard';
 import { captureStaticCharts, STATIC_CHART_API } from './staticChartCapture';
+import { assertChartBlocksExportable, blockImageApi, chartCaptureSuggestions, drawChartBlocks, inspectChartBlocks } from './chartBlocks';
+import { blankRenderableBlocks } from '../src/renderableBlocks';
 import {
     AGENT_CAPABILITY_PROVIDER,
     PROVIDERS_CHANGED_EVENT,
@@ -269,6 +273,8 @@ export default class HWPXExporterPlugin extends Plugin {
     settings: HWPXExporterSettings = { ...DEFAULT_SETTINGS };
     private preExportRemembered = new Set<string>();
     private preExportTemplates = new Map<string, { mtime: number; size: number; inspection: TemplateInspection }>();
+    private templateFieldsCache = new TemplateFieldsCache();
+    private onePageTextCache = new TemplateFileCache((bytes) => measureOnePageText(bytes, getLocale()));
     private agentProvider?: AgentCapabilityProvider;
     private settingTab?: HWPXExporterSettingTab;
 
@@ -392,6 +398,10 @@ export default class HWPXExporterPlugin extends Plugin {
             if (!file) throw new Error(`Note not found: ${notePath}`);
             return file;
         };
+        const fromTemplate = async <T>(cache: { retain(paths: ReadonlySet<string>): void; get(path: string): Promise<T> }, templatePath: string): Promise<T> => {
+            cache.retain(new Set(this.getTemplateFilesInSelectedFolder().map((file) => this.resolveTemplateAbsolutePath(file.path))));
+            return cache.get(this.resolveTemplateAbsolutePath(templatePath));
+        };
         this.agentProvider = createAgentProvider({
             id: this.manifest.id,
             name: this.manifest.name,
@@ -414,10 +424,12 @@ export default class HWPXExporterPlugin extends Plugin {
             assertTemplatePath: p => assertVaultRealPath(this.getFileSystemAdapter().getBasePath(), p),
             hasPathCollision: p => hasNormalizedDiskPath(this.getFileSystemAdapter().getBasePath(), p),
             staticChartAvailable: () => {
-                const plugins = (this.app as unknown as { plugins?: { getPlugin?(id: string): unknown } }).plugins;
-                const plugin = plugins?.getPlugin?.('chart-hands') as { [STATIC_CHART_API]?: { protocol?: string; version?: number; render?: unknown } } | null | undefined;
-                const renderer = plugin?.[STATIC_CHART_API];
+                const renderer = this.chartHandsPlugin()?.[STATIC_CHART_API];
                 return renderer?.protocol === 'chart-hands-static' && renderer.version === 1 && typeof renderer.render === 'function';
+            },
+            chartBlocks: (markdown) => {
+                const api = blockImageApi(this.chartHandsPlugin());
+                return api ? inspectChartBlocks(markdown, api, this.settings) : null;
             },
             readNote: async (notePath) => {
                 const file = noteFile(notePath);
@@ -432,7 +444,7 @@ export default class HWPXExporterPlugin extends Plugin {
                 const file = noteFile(notePath);
                 return file !== null && this.resolveVaultImageAbsolutePath(source, file) !== null;
             },
-            convert: async (markdown, notePath, templatePath, outputAbsolutePath, signal, noteIdentity, captureBlockIndex) => {
+            convert: async (markdown, notePath, templatePath, outputAbsolutePath, signal, noteIdentity, captureBlockIndex, trialPictures) => {
                 const file = requireNote(notePath);
                 const templateAbsolutePath = this.resolveTemplateAbsolutePath(templatePath);
                 if (!fs.existsSync(templateAbsolutePath)) {
@@ -440,10 +452,12 @@ export default class HWPXExporterPlugin extends Plugin {
                 }
                 const vaultRoot = this.getFileSystemAdapter().getBasePath();
                 return frozenPreflight({ markdown, noteAbsolutePath: path.join(vaultRoot, file.path),
-                    templateAbsolutePath, outputAbsolutePath, vaultRoot, config: this.buildConversionConfig(), signal, noteIdentity, captureBlockIndex,
+                    templateAbsolutePath, outputAbsolutePath, vaultRoot, config: this.buildConversionConfig(), signal, noteIdentity, captureBlockIndex, trialPictures,
                     resolveImage: (source) => this.resolveVaultImageAbsolutePath(source, file) });
             },
             inspectTemplate: (templatePath) => inspectTemplate(this.resolveTemplateAbsolutePath(templatePath)),
+            templateFields: (templatePath) => fromTemplate(this.templateFieldsCache, templatePath),
+            onePageText: (templatePath) => fromTemplate(this.onePageTextCache, templatePath),
             // export_note (commit effect): template identity, in-memory render, and the Vault write.
             templateHash: async (templatePath) => {
                 const absolute = this.resolveTemplateAbsolutePath(templatePath);
@@ -665,6 +679,11 @@ export default class HWPXExporterPlugin extends Plugin {
         return { outputPath: outputVaultPath, report, disabledLanguages, captureFailures };
     }
 
+    private chartHandsPlugin() {
+        const plugins = (this.app as unknown as { plugins?: { getPlugin?(id: string): unknown } }).plugins;
+        return plugins?.getPlugin?.('chart-hands') as { [STATIC_CHART_API]?: Parameters<typeof captureStaticCharts>[1] } | null | undefined;
+    }
+
     /** Render capture + conversion of one note into an absolute output path. */
     private async convertNote(file: TFile, templatePath: string, outputAbsolutePath: string, frozen?: { signal?: AbortSignal; markdown: string; templateAbsolutePath: string; record(path: string, bytes: Uint8Array): void; selectionObserver?: ObservedBlockRecorder; splitRoleMarkerLines?: boolean }, onDisabledLanguages?: (languages: DisabledCapture[]) => void, onCaptureFailures?: (failures: CaptureFailure[]) => void): Promise<ConversionReport> {
         const adapter = this.getFileSystemAdapter();
@@ -675,23 +694,32 @@ export default class HWPXExporterPlugin extends Plugin {
 
         frozen?.signal?.throwIfAborted();
         const sourceMarkdown = frozen?.markdown ?? await this.app.vault.cachedRead(file);
-        onDisabledLanguages?.(disabledCaptureLanguages(sourceMarkdown, this.settings));
-        if (frozen && hasUnboundThirdPartyCapture(sourceMarkdown, this.settings)) throw new Error('Third-party rendered-block inputs cannot yet be completely bound for agent export.');
-        const plugins = (this.app as unknown as { plugins?: { getPlugin?(id: string): unknown } }).plugins;
-        const chartHands = plugins?.getPlugin?.('chart-hands') as { [STATIC_CHART_API]?: Parameters<typeof captureStaticCharts>[1] } | null | undefined;
-        const staticCharts = await captureStaticCharts(stripObsidianComments(sourceMarkdown), chartHands?.[STATIC_CHART_API], frozen?.signal);
+        const captureOptions = { ...this.settings, thirdPartyLanguages: [...this.settings.thirdPartyLanguages] };
+        const stripped = stripObsidianComments(sourceMarkdown);
+        const chartHands = this.chartHandsPlugin();
+        const api = blockImageApi(chartHands);
+        const charts = api ? inspectChartBlocks(sourceMarkdown, api, captureOptions) : [];
+        if (frozen) {
+            assertChartBlocksExportable(charts, captureOptions, true);
+            const rest = blankRenderableBlocks(stripped, charts.filter(chart => chart.ok).map(chart => chart.block));
+            if (hasUnboundThirdPartyCapture(rest, captureOptions)) throw new Error('Third-party rendered-block inputs cannot yet be completely bound for agent export.');
+        }
+        const chartImages = api ? await drawChartBlocks(stripped, charts, api, captureOptions, !!frozen, frozen?.signal) : null;
+        const renderedCharts = chartImages ?? await captureStaticCharts(stripped, chartHands?.[STATIC_CHART_API], frozen?.signal);
+        const remaining = chartImages?.rest ?? sourceMarkdown;
+        onDisabledLanguages?.(chartCaptureSuggestions(disabledCaptureLanguages(remaining, captureOptions), api ? charts : null, captureOptions.captureRenderedBlocks));
         const captureWidthPx = this.settings.captureWidthPx > 0
             ? this.settings.captureWidthPx
             : Math.floor(new ConversionConfig().IMAGE_MAX_WIDTH_MM * 96 / 25.4);
         // Commented-out blocks are not rendered by Obsidian and would only spend the capture budget.
-        const capture = await captureRenderableBlocks(staticCharts.markdown, {
+        const capture = await captureRenderableBlocks(renderedCharts.markdown, {
             app: this.app,
             sourcePath: file.path,
-            captureRenderedBlocks: this.settings.captureRenderedBlocks,
-            captureSvgFiles: this.settings.captureSvgFiles,
-            captureMermaid: this.settings.captureMermaid,
-            captureThirdPartyRenderers: this.settings.captureThirdPartyRenderers,
-            thirdPartyLanguages: this.settings.thirdPartyLanguages,
+            captureRenderedBlocks: captureOptions.captureRenderedBlocks,
+            captureSvgFiles: captureOptions.captureSvgFiles,
+            captureMermaid: captureOptions.captureMermaid,
+            captureThirdPartyRenderers: captureOptions.captureThirdPartyRenderers,
+            thirdPartyLanguages: captureOptions.thirdPartyLanguages,
             rasterScale: this.settings.rasterScale,
             captureWidthPx,
             captureTimeoutMs: this.settings.captureTimeoutMs,
@@ -721,6 +749,7 @@ export default class HWPXExporterPlugin extends Plugin {
         }
         const markdown = rewriteObsidianImageEmbeds(capture.markdown);
         const inputAbsolutePath = path.join(adapter.getBasePath(), file.path);
+        const usedChartSources = new Set<string>();
         const report = await convertString(markdown, outputAbsolutePath, {
             referenceDoc: templateAbsolutePath,
             config: this.buildConversionConfig(),
@@ -731,7 +760,9 @@ export default class HWPXExporterPlugin extends Plugin {
             splitRoleMarkerLines: frozen?.splitRoleMarkerLines ?? await templateDerivedMode(readBoundedPreflightInput(templateAbsolutePath, TEMPLATE_MAX_BYTES)),
             imagePathResolver: (source) => this.resolveVaultImageAbsolutePath(source, file),
             imageAssetResolver: (source) => {
-                const asset = staticCharts.assets.get(source) ?? capture.assets.get(source);
+                const chartAsset = renderedCharts.assets.get(source);
+                if (chartAsset) usedChartSources.add(source);
+                const asset = chartAsset ?? capture.assets.get(source);
                 if (asset) return { bytes: asset.bytes, ext: asset.ext, displayWidthPx: asset.displayWidthPx, displayHeightPx: asset.displayHeightPx };
                 if (!frozen) return null;
                 const absolute = this.resolveVaultImageAbsolutePath(source, file);
@@ -745,8 +776,9 @@ export default class HWPXExporterPlugin extends Plugin {
             },
         });
         const combined = new ConversionReportCollector();
-        combined.merge(captureReport(sourceMarkdown, this.settings, capture));
+        combined.merge(captureReport(remaining, captureOptions, capture));
         combined.merge(report);
+        combined.chartPictures += usedChartSources.size;
         const combinedReport = combined.toJSON();
         if (combinedReport.warnings.length > 0) {
             console.debug(`[HWPX Exporter] Conversion report for ${file.path}`, combinedReport);
@@ -880,8 +912,7 @@ export default class HWPXExporterPlugin extends Plugin {
             if (!skipPreCheck) {
                 const refresh = async () => {
                     await saveOpenEditors();
-                    const plugins = (this.app as unknown as { plugins?: { getPlugin?(id: string): unknown } }).plugins;
-                    const chart = plugins?.getPlugin?.('chart-hands') as { [STATIC_CHART_API]?: unknown } | undefined;
+                    const chart = this.chartHandsPlugin();
                     return preExportCheck({ markdown: await this.app.vault.cachedRead(file), options: this.settings,
                         resolveImage: source => this.resolveVaultImageAbsolutePath(source, file), exists: fs.existsSync,
                         fallbackExists: source => {
@@ -889,7 +920,7 @@ export default class HWPXExporterPlugin extends Plugin {
                             try { MarkdownToHwpx.validateImagePath(source, noteDir); } catch { return false; }
                             return fs.existsSync(source) || fs.existsSync(path.join(noteDir, source));
                         },
-                        renderer: chart?.[STATIC_CHART_API], inspect: async () => {
+                        renderer: chart?.[STATIC_CHART_API], blockImageApi: blockImageApi(chart), inspect: async () => {
                             const absolute = this.resolveTemplateAbsolutePath(templatePath);
                             const stat = fs.statSync(absolute);
                             const cached = this.preExportTemplates.get(absolute);

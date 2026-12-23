@@ -14,7 +14,7 @@ import { verifyEmptyDirectory, verifyInflatedBudget, ZipBudgetError } from './zi
 
 export const PREVIEW_TEXT_MAX_CHARS = 1024;
 
-async function loadTemplateZip(input: Buffer, signal?: AbortSignal): Promise<JSZip> {
+export async function loadTemplateZip(input: Buffer, signal?: AbortSignal): Promise<JSZip> {
     // JSZip retains the input bytes while asynchronous work runs.
     const bytes = Buffer.from(input);
     try {
@@ -46,7 +46,8 @@ export function buildPreviewText(sectionXml: string): string {
     for (const match of sectionXml.matchAll(token)) {
         const tag = match[0];
         if (match[1] !== undefined) {
-            out += templateTextContent(match[1]).replace(/\n/g, '\r\n');
+            const text = match[1].replace(/&#(91|93|123|125);/g, (_entity, code: string) => String.fromCharCode(Number(code)));
+            out += templateTextContent(text).replace(/\n/g, '\r\n');
         } else if (tag.startsWith('<hp:tab')) {
             out += '\t';
         } else if (tag.startsWith('<hp:tc')) {
@@ -71,6 +72,16 @@ export function buildPreviewText(sectionXml: string): string {
 // ============================================================
 // Template reading
 // ============================================================
+
+export async function readTemplateSectionFromBytes(
+    bytes: Uint8Array | Buffer,
+    signal?: AbortSignal
+): Promise<string> {
+    const zip = await loadTemplateZip(Buffer.from(bytes), signal);
+    const sectionFile = zip.file('Contents/section0.xml');
+    if (!sectionFile) throw new TemplateError('Missing Contents/section0.xml in template');
+    return sectionFile.async('string');
+}
 
 export async function readTemplate(referencePath: string): Promise<{
     headerXml: string;
@@ -111,7 +122,8 @@ export async function writeHwpxOutput(
     signal?: AbortSignal,
     observeSection?: (xml: string) => void,
     observeArchive?: (bytes: Uint8Array) => void,
-    observeFirstMerge?: (original: string, merged: string) => void
+    observeFirstMerge?: (original: string, merged: string) => void,
+    fillAdditionalSectionTitle?: (xml: string) => string
 ): Promise<void> {
     signal?.throwIfAborted();
     const refZip = await loadTemplateZip(refDocBytes, signal);
@@ -155,8 +167,11 @@ export async function writeHwpxOutput(
             outZip.file(name, Buffer.from(buildManifest(
                 await file.async('string'), images, title
             ), 'utf8'));
+        } else if (/^Contents\/section[^/]*\.xml$/.test(name)) {
+            const xml = data.toString('utf8');
+            outZip.file(name, Buffer.from(omitTextParagraphLineSegments(fillAdditionalSectionTitle?.(xml) ?? xml), 'utf8'));
         } else {
-            outZip.file(name, /^Contents\/section[^/]*\.xml$/.test(name) ? Buffer.from(omitTextParagraphLineSegments(data.toString('utf8')), 'utf8') : data);
+            outZip.file(name, data);
         }
     }
 
@@ -482,7 +497,7 @@ export function buildManifest(
     // The template thumbnail is dropped from the package (see writeHwpxOutput).
     let xml = hpfXml.replace(/<opf:item\b[^>]*href="Preview\/PrvImage\.[^"]*"[^>]*\/>\s*/g, '');
     if (title) {
-        xml = xml.replace(/<opf:title>.*?<\/opf:title>/, `<opf:title>${escapeXml(title)}</opf:title>`);
+        xml = xml.replace(/<opf:title>.*?<\/opf:title>/, () => `<opf:title>${escapeXml(title)}</opf:title>`);
     }
     if (images.length > 0) {
         const items = images.map((img) => {

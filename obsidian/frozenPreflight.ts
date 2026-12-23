@@ -10,6 +10,7 @@ import { artifactId } from './artifactIdentity';
 import { SelectionRecorder } from '../src/selectionObservation';
 import { ObservedBlockRecorder } from '../src/observedBlockIndex';
 import { PREFLIGHT_MAX_FILE_BYTES, readBoundedPreflightInput, withPreflightTemplate } from './preflightTemplate';
+import type { TrialPictures } from './chartBlocks';
 
 const MAX_TOTAL_BYTES = 128 * 1024 * 1024;
 const MAX_INPUTS = 32;
@@ -49,6 +50,7 @@ export async function frozenPreflight(input: {
     noteIdentity?: { sha256: string; sizeBytes: number };
     /** Internal only; never include this index in check_export's model result. */
     captureBlockIndex?: boolean;
+    trialPictures?: TrialPictures;
     resolveImage(source: string): string | null;
 }) {
     input.signal?.throwIfAborted();
@@ -87,6 +89,8 @@ export async function frozenPreflight(input: {
     };
     const asset = (source: string): ResolvedImageAsset | null => {
         input.signal?.throwIfAborted();
+        const placeholder = input.trialPictures?.assets.get(source);
+        if (placeholder) return placeholder;
         if (bySource.has(source)) return bySource.get(source) ?? null;
         const candidate = input.resolveImage(source);
         input.signal?.throwIfAborted();
@@ -109,7 +113,7 @@ export async function frozenPreflight(input: {
         const bytes = readBoundedPreflightInput(frozenTemplate, PREFLIGHT_MAX_FILE_BYTES);
         record(template, bytes);
         const mode = await readTemplateMode(bytes, input.signal);
-        return convertString(rewriteObsidianImageEmbeds(input.markdown), input.outputAbsolutePath, {
+        return convertString(rewriteObsidianImageEmbeds(input.trialPictures?.markdown ?? input.markdown), input.outputAbsolutePath, {
             referenceDoc: frozenTemplate,
             config,
             inputPath: input.noteAbsolutePath,

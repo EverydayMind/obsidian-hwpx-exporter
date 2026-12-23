@@ -60,7 +60,7 @@ export function scanRenderableBlocks(
     const frontmatter = findFrontmatterRange(markdown);
     if (frontmatter) excluded.push(frontmatter);
 
-    const fences = scanFencedBlocks(markdown);
+    const fences = scanFencedBlocks(markdown, frontmatter?.end ?? 0);
     for (const fence of fences) {
         excluded.push(fence);
         if (languages.has(fence.language)) {
@@ -72,7 +72,7 @@ export function scanRenderableBlocks(
                 source: fence.source,
                 original: markdown.slice(fence.start, fence.end),
                 hint: fence.language,
-                alt: fence.language,
+                alt: '',
             });
         }
     }
@@ -113,6 +113,14 @@ export function spliceBlocks(
     return { markdown: result, inserted: inserted.reverse() };
 }
 
+export function blankRenderableBlocks(markdown: string, blocks: RenderableBlock[]): string {
+    let rest = markdown;
+    for (const block of [...blocks].sort((a, b) => b.start - a.start)) {
+        rest = rest.slice(0, block.start) + block.original.replace(/[^\r\n]/g, '') + rest.slice(block.end);
+    }
+    return rest;
+}
+
 export function parseSizeHint(alias: string): SizeHint | undefined {
     const value = alias.trim();
     const match = /^(\d+)(?:x(\d+))?$/i.exec(value);
@@ -130,8 +138,8 @@ export function isSvgPath(source: string): boolean {
     return path.extname(withoutFragment).toLowerCase() === '.svg';
 }
 
-function scanFencedBlocks(markdown: string): FenceBlock[] {
-    const lines = getLines(markdown);
+function scanFencedBlocks(markdown: string, after: number): FenceBlock[] {
+    const lines = getLines(markdown, after);
     const result: FenceBlock[] = [];
     let open: {
         start: number;
@@ -290,13 +298,29 @@ function scanMarkdownSvgImages(markdown: string, excluded: Range[]): RenderableB
 }
 
 function formatReplacement(block: RenderableBlock, syntheticPath: string): string {
-    const alt = escapeAlt(block.alt || path.basename(block.hint));
-    const image = `![${alt}](${syntheticPath})`;
+    const alt = block.kind === 'code-block' ? encodeBlockAlt(block.alt) : escapeAlt(block.alt);
+    const title = block.kind === 'code-block' && alt ? ` "${alt}"` : '';
+    const image = `![${alt}](${syntheticPath}${title})`;
     const lineEnding = /\r?\n$/.exec(block.original)?.[0] ?? '';
-    if (block.context.kind === 'indented') {
-        return `${block.context.linePrefix}${image}${lineEnding}`;
+    const prefix = block.context.kind === 'indented' ? block.context.linePrefix : '';
+    if (block.kind === 'code-block' && block.context.kind !== 'inline' && !prefix.trim()) {
+        const separator = lineEnding || (/\r\n/.test(block.original) ? '\r\n' : '\n');
+        return `${separator}${prefix}${image}${lineEnding}${lineEnding}`;
     }
-    return `${image}${block.context.kind === 'inline' ? '' : lineEnding}`;
+    return `${prefix}${image}${block.context.kind === 'inline' ? '' : lineEnding}`;
+}
+
+function encodeBlockAlt(value: string): string {
+    // Protect punctuation from Markdown, Obsidian comments, and the LaTeX preprocessor.
+    return value.replace(/[!-/:-@[-`{-~]/g, (character) => `&#${character.charCodeAt(0)};`);
+}
+
+export function decodeCapturedBlockAlt(source: string, value: string): string | undefined {
+    if (!/^hwpx-(?:render|static-chart)-[a-f\d-]+\.png$/i.test(source)) return undefined;
+    return value.replace(/&#(\d{2,3});/g, (entity, code: string) => {
+        const point = Number(code);
+        return point >= 33 && point <= 126 ? String.fromCharCode(point) : entity;
+    });
 }
 
 function nestedTokenGroups(token: Token): Token[][] {
@@ -327,7 +351,7 @@ function escapeAlt(value: string): string {
 function findFrontmatterRange(markdown: string): Range | null {
     const firstLine = /^(---|\+\+\+)\r?\n/.exec(markdown);
     if (!firstLine || firstLine[1] !== '---') return null;
-    const close = /^(---|\.\.\.)\s*\r?$/gm;
+    const close = /^(---|\.\.\.)[ \t]*(?:\r?\n|$)/gm;
     close.lastIndex = firstLine[0].length;
     const match = close.exec(markdown);
     return match ? { start: 0, end: match.index + match[0].length } : { start: 0, end: markdown.length };
@@ -345,9 +369,8 @@ function scanInlineCodeRanges(markdown: string, excluded: Range[]): Range[] {
     return result;
 }
 
-function getLines(markdown: string): { start: number; end: number; text: string }[] {
+function getLines(markdown: string, start: number): { start: number; end: number; text: string }[] {
     const result: { start: number; end: number; text: string }[] = [];
-    let start = 0;
     while (start <= markdown.length) {
         const newline = markdown.indexOf('\n', start);
         const end = newline >= 0 ? newline + 1 : markdown.length;

@@ -12,6 +12,7 @@ HWPX Exporter exports Markdown notes to Hangul (Hancom Office) HWPX documents. T
 - **Template guide**: a Markdown note, *HWPX template authoring guide*, is installed next to the templates.
 - **App language**: the interface, the agent tool wording and the names of the installed templates and guide follow the app language (Korean when Obsidian is set to Korean, English otherwise). Files installed earlier keep their names.
 - **Template inspector**: lists the markers a template defines, flags likely typos and shows what falls back to default formatting.
+- **Charts**: with Chart Hands 0.15.0 or later, `plotly` and `chart-hands-static` charts are drawn into the document as pictures.
 - **Rendered blocks**: Mermaid diagrams and SVG files can be captured as images. Other code-block renderers are opt-in.
 - **API for AI agent plugins**: an agentinterop v1 provider (see below).
 
@@ -51,8 +52,8 @@ Copy `Sample template.hwpx` (`견본 템플릿.hwpx` in Korean), open it in Hang
 
 HWPX Exporter exposes an agentinterop v1 capability provider on its plugin instance. A compatible agent host can read the tool definitions and call them after you approve them in the host:
 
-- `get_export_options`: available templates, output location, naming and capture settings.
-- `check_export`: a trial conversion of one note in the OS temp folder. It reports the output path, the note's structure, images that cannot be embedded and code blocks that would be captured. Nothing is written to the vault.
+- `get_export_options`: available templates with the frontmatter fields they print and how much text one page holds, output location, naming and capture settings.
+- `check_export`: a trial conversion of one note in the OS temp folder. It reports the output path, the note's structure, the estimated number of pages, images that cannot be embedded, and charts and code blocks that would be drawn or captured. Nothing is written to the vault.
 - `export_note`: exports a note to a new `.hwpx` file. This is a *commit* tool: the host shows the exact file to be created and asks you before anything is written. It never replaces an existing file and never writes into hidden folders.
 
 ### About the agentinterop v1 provider

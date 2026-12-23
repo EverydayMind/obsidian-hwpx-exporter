@@ -104,10 +104,14 @@ export function decodeTemplateElements(innerXml: string, elements: string[]): st
 }
 
 
+export function stripVariationSelectors(text: string): string {
+    return text.replace(/[\uFE0E\uFE0F]/g, '');
+}
+
 export function encodeTemplateText(text: string, elements: string[]): string {
     let cursor = 0;
     let xml = '';
-    const literal = (value: string): string => escapeXml(value).replace(/\t/g, '<hp:tab/>').replace(/\n/g, '<hp:lineBreak/>');
+    const literal = (value: string): string => escapeXml(stripVariationSelectors(value)).replace(/\t/g, '<hp:tab/>').replace(/\n/g, '<hp:lineBreak/>');
     for (const match of text.matchAll(ELEMENT_SENTINEL_PATTERN)) {
         xml += literal(text.slice(cursor, match.index)) + (elements[match[1].codePointAt(0)! - ELEMENT_SENTINEL_BASE] ?? '');
         cursor = match.index + match[0].length;

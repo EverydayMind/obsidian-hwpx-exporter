@@ -44,10 +44,22 @@ export class PreExportModal extends Modal {
             for (const item of facts.markers) list.createEl('li', { text: item.suggestion ? `${item.marker} → ${item.suggestion}` : item.marker });
         }
         if (facts.inspectionError) el.createEl('p', { text: L({ ko: `템플릿을 검사하지 못했습니다: ${facts.inspectionError}`, en: `Could not inspect the template: ${facts.inspectionError}` }) });
+        if (facts.chartCheck?.exceeded) {
+            const { limit } = facts.chartCheck;
+            el.createEl('p', { text: L({ ko: `Chart Hands는 한 노트에서 차트 ${limit}개까지 그립니다.`, en: `Chart Hands draws up to ${limit} charts per note.` }) });
+        }
         if (decision.blocked) {
-            el.createEl('p', { text: L({ ko: `데이터 차트 ${facts.charts}개를 그림으로 만들 수 없어 내보낼 수 없습니다.`, en: `${facts.charts} data charts cannot be rendered as images, so export cannot continue.` }) });
+            const refusals = facts.chartCheck?.staticRefusals;
+            const count = refusals?.length ?? facts.charts;
+            el.createEl('p', { text: L({ ko: `데이터 차트 ${count}개를 그림으로 만들 수 없어 내보낼 수 없습니다.`, en: `${count} data charts cannot be rendered as images, so export cannot continue.` }) });
+            if (refusals?.length) {
+                const list = el.createEl('ul');
+                for (const { line, reason } of refusals) {
+                    list.createEl('li', { text: L({ ko: `chart-hands-static ${line}줄(${reason})`, en: `chart-hands-static at line ${line} (${reason})` }) });
+                }
+            }
             if (facts.rendererMissing) el.createEl('p', { text: L({ ko: 'Chart Hands의 차트 그림 기능을 찾지 못했습니다. Chart Hands를 켜거나 새 판으로 바꾸세요.', en: "Chart Hands' chart image feature was not found. Turn on or update Chart Hands." }) });
-            if (facts.charts > 10) el.createEl('p', { text: L({ ko: '데이터 차트를 10개 이하로 줄이세요.', en: 'Reduce data charts to 10 or fewer.' }) });
+            if (!facts.chartCheck && facts.charts > 10) el.createEl('p', { text: L({ ko: '데이터 차트를 10개 이하로 줄이세요.', en: 'Reduce data charts to 10 or fewer.' }) });
             el.createEl('button', { text: L({ ko: '닫기', en: 'Close' }) }).onclick = () => this.close();
             return;
         }

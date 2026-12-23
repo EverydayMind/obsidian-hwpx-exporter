@@ -6,6 +6,7 @@ import { prepareMermaidSource, prepareRenderSource } from './renderSource';
 import type { LayerBox, LayerCandidate } from './captureLayers';
 import { isTransparentColor, selectLayerStack } from './captureLayers';
 import { captureLanguages } from './captureSelection';
+import { sourceChartTitle } from './chartTitles';
 
 export interface SvgBinaryAsset {
     vaultPath: string;
@@ -127,7 +128,9 @@ export async function captureRenderableBlocks(
                         const captured = await captureStaticSvg(block, options, budget);
                         assets.set(syntheticPath, captured);
                     }
-                    replacements.push({ block, syntheticPath });
+                    const replacement = block.kind === 'code-block' && block.hint === 'plotly'
+                        ? { ...block, alt: sourceChartTitle('plotly', block.source) } : block;
+                    replacements.push({ block: replacement, syntheticPath });
                     sequence += 1;
                 } catch (error) {
                     const message = toErrorMessage(error);

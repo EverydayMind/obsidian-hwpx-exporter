@@ -52,8 +52,8 @@ export function appliedOutputMarker(fact: SelectionFact): string | null {
 export class OutputParagraphAnchors {
     private readonly candidates = new WeakMap<SelectionFact, { original: string; packaged: string }>();
     private readonly candidateCounts = new Map<string, number>();
-    /** Original paragraph digest → packaged digest of its rewrite; null when two rewrites disagree. */
-    private readonly rewrites = new Map<string, string | null>();
+    /** Original paragraph digest → raw and packaged digests of its rewrite. */
+    private readonly rewrites = new Map<string, { raw: string; packaged: string } | null>();
     private firstMerge: { original: string; merged: string } | null = null;
     private pendingMerge: { original: string; merged: string } | null = null;
     private section: Map<string, number | null> | null = null;
@@ -74,13 +74,31 @@ export class OutputParagraphAnchors {
         this.candidateCounts.set(hash, (this.candidateCounts.get(hash) ?? 0) + 1);
     }
 
-    /** The converter's exact rewrite of an emitted paragraph (a blank paragraph took its space before). */
+    /** The converter's exact rewrite of an emitted paragraph. */
     recordRewrite(original: string, rewritten: string): void {
         if (original.length > MAX_XML_LENGTH || rewritten.length > MAX_XML_LENGTH) return;
         const key = digest(original.trim());
         const sentinel = '<hp:p></hp:p>';
+        const raw = digest(rewritten.trim());
+        if (raw === key) return;
         const packaged = digest(omitTextParagraphLineSegments(sentinel + rewritten.trim()).slice(sentinel.length));
-        this.rewrites.set(key, this.rewrites.has(key) && this.rewrites.get(key) !== packaged ? null : packaged);
+        const previous = this.rewrites.get(key);
+        this.rewrites.set(key, previous === undefined || previous?.raw === raw ? { raw, packaged } : null);
+    }
+
+    private packagedDigest(original: string, packaged: string): string | null {
+        const seen = new Set<string>();
+        let raw = original;
+        while (!seen.has(raw)) {
+            if (this.firstMerge?.original === raw) return this.firstMerge.merged;
+            const rewrite = this.rewrites.get(raw);
+            if (rewrite === undefined) return packaged;
+            if (rewrite === null) return null;
+            seen.add(raw);
+            raw = rewrite.raw;
+            packaged = rewrite.packaged;
+        }
+        return null;
     }
 
     /** Only the packer's exact first-body merge can establish this mapping. */
@@ -144,9 +162,7 @@ export class OutputParagraphAnchors {
             if (block.selection.requested.variantState === 'redacted') return [];
             const candidate = this.candidates.get(block.selection);
             if (!candidate || this.candidateCounts.get(candidate.original) !== 1) return [];
-            const rewritten = this.rewrites.get(candidate.original);
-            const mapped = this.firstMerge?.original === candidate.original
-                ? this.firstMerge.merged : rewritten !== undefined ? rewritten : candidate.packaged;
+            const mapped = this.packagedDigest(candidate.original, candidate.packaged);
             const paragraph = mapped === null ? undefined : positions.get(mapped);
             // Inside a list that starts in the body, two kinds are body
             // paragraphs of the output: a top-level item (no parent block)

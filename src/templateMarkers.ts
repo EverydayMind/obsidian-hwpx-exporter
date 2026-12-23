@@ -13,6 +13,8 @@
 
 export type MarkerOptions = Record<string, string | true>;
 
+export const META_MARKER = /\{\{META:([^{}|<>]+?)(?:\|format=([^{}<>]*))?\}\}/g;
+
 export interface ParsedMarker {
     /** Option-free marker text as it stays in the template XML. */
     canonical: string;
