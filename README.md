@@ -53,8 +53,8 @@ Copy `Sample template.hwpx` (`견본 템플릿.hwpx` in Korean), open it in Hang
 HWPX Exporter exposes an agentinterop v1 capability provider on its plugin instance. A compatible agent host can read the tool definitions and call them after you approve them in the host:
 
 - `get_export_options`: available templates with the frontmatter fields they print and how much text one page holds, output location, naming and capture settings.
-- `check_export`: a trial conversion of one note in the OS temp folder. It reports the output path, the note's structure, the estimated number of pages, images that cannot be embedded, and charts and code blocks that would be drawn or captured. Nothing is written to the vault.
-- `export_note`: exports a note to a new `.hwpx` file. This is a *commit* tool: the host shows the exact file to be created and asks you before anything is written. It never replaces an existing file and never writes into hidden folders.
+- `check_export`: a trial conversion of one note in the OS temp folder. It reports the output path, the note's structure, the estimated number of pages, images that cannot be embedded, and charts and code blocks that would be drawn or captured. Given the length you asked for (`max_pages`), it says how much to cut. Nothing is written to the vault.
+- `export_note`: exports a note to a new `.hwpx` file. This is a *commit* tool: the host shows the exact file to be created and asks you before anything is written. It never replaces an existing file and never writes into hidden folders. With `max_pages`, a note that runs longer is held back first, with the amount to cut.
 
 ### About the agentinterop v1 provider
 

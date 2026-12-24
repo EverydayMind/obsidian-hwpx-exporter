@@ -27,12 +27,12 @@ interface BlockImageApi {
     protocol: 'chart-hands-block-image';
     version: 1;
     languages: readonly string[];
-    check(language: string, source: string): { ok: true; title?: string; width?: number; height?: number } | { ok: false; reason: string };
+    check(language: string, source: string): { ok: true; title?: string; width?: number; height?: number } | { ok: false; reason: string; empty?: boolean };
     render(language: string, source: string, signal?: AbortSignal): Promise<ChartImage>;
 }
 
 export type InspectedChartBlock = { language: ChartLanguage; line: number; block: RenderableBlock }
-    & ({ ok: true; title?: string; width: number; height: number } | { ok: false; reason: string });
+    & ({ ok: true; title?: string; width: number; height: number; slip?: string } | { ok: false; reason: string; empty?: true });
 
 export function blockImageApi(plugin: unknown): BlockImageApi | null {
     const api = (plugin as { [BLOCK_IMAGE_API]?: Partial<BlockImageApi> } | null | undefined)?.[BLOCK_IMAGE_API];
@@ -43,6 +43,27 @@ export function blockImageApi(plugin: unknown): BlockImageApi | null {
 
 function singleLine(value: unknown): string {
     return Array.from(String(value instanceof Error ? value.message : value).replace(/\s+/g, ' ').trim()).slice(0, 200).join('');
+}
+
+/** A period among others with a stray character between its digits ("2도026-04") or there twice: a slip in a copied block. */
+function mistypedPeriod(source: string): string | undefined {
+    let labels: unknown;
+    try { labels = (JSON.parse(source) as { labels?: unknown } | null)?.labels; } catch { return undefined; }
+    if (!Array.isArray(labels)) return undefined;
+    const period = /^\d{4}(?:[-./]\d{1,2}){0,2}$/, texts = labels.filter((label): label is string => typeof label === 'string');
+    if (texts.filter(text => period.test(text)).length < 2) return undefined;
+    const slip = texts.find(text => /^\d+[^\d\-./]+\d/.test(text) && period.test(text.replace(/[^\d\-./]/g, '')));
+    if (slip === undefined) {
+        const second = labels.findIndex((label, i) => typeof label === 'string' && period.test(label) && labels.indexOf(label) < i);
+        if (second < 0) return undefined;
+        const label = labels[second] as string, first = labels.indexOf(label) + 1;
+        return singleLine(L({
+            ko: `labels에 두 번 있는 기간: "${label}"(${first}번째, ${second + 1}번째). 틀린 쪽을 맞는 기간으로 고친다`,
+            en: `"${label}" is in labels twice (items ${first} and ${second + 1}); correct the wrong one`,
+        }));
+    }
+    const right = slip.replace(/[^\d\-./]/g, '');
+    return singleLine(L({ ko: `labels의 "${slip}"에 다른 글자가 끼었다. "${right}"로 고친다`, en: `"${slip}" in labels has a stray character; write "${right}"` }));
 }
 
 export function inspectChartBlocks(markdown: string, api: BlockImageApi, options: Pick<CaptureOptions, 'captureRenderedBlocks'>): InspectedChartBlock[] {
@@ -70,12 +91,13 @@ export function inspectChartBlocks(markdown: string, api: BlockImageApi, options
         }
         try {
             const checked = api.check(language, block.source);
-            if (!checked.ok) return { ...item, ok: false, reason: singleLine(checked.reason) };
+            if (!checked.ok) return { ...item, ok: false, reason: singleLine(checked.reason), ...(checked.empty === true ? { empty: true as const } : {}) };
             const title = chartTitle(checked.title);
             const { width, height } = checked;
             const size = width !== undefined && height !== undefined && validDisplaySize(width, height)
                 ? { width, height } : { width: 700, height: language === 'plotly' ? 450 : 420 };
-            return { ...item, ...size, ok: true, ...(title ? { title } : {}) };
+            const slip = language === 'chart-hands-static' ? mistypedPeriod(block.source) : undefined;
+            return { ...item, ...size, ok: true, ...(title ? { title } : {}), ...(slip ? { slip } : {}) };
         } catch (error) {
             return { ...item, ok: false, reason: singleLine(error) };
         }
@@ -96,6 +118,11 @@ export function plotlyUsesScreenCapture(options: CaptureOptions): boolean {
         && options.thirdPartyLanguages.some(language => language.trim().toLowerCase() === 'plotly');
 }
 
+/** Whether an agent's export stops at this block. Without screen capture a refused plotly block stays as code, but one with nothing to draw is a mistake. */
+export function chartBlocksSaving(chart: InspectedChartBlock, options: CaptureOptions): boolean {
+    return chart.ok ? chart.slip !== undefined : (chart.language === 'chart-hands-static' || chart.empty === true || plotlyUsesScreenCapture(options));
+}
+
 export function chartCaptureSuggestions(disabled: DisabledCapture[], charts: InspectedChartBlock[] | null, captureRenderedBlocks: boolean): DisabledCapture[] {
     if (!charts || captureRenderedBlocks) return disabled;
     const plotly: DisabledCapture = { hint: 'plotly', switches: ['captureRenderedBlocks'] };
@@ -106,8 +133,10 @@ export function chartCaptureSuggestions(disabled: DisabledCapture[], charts: Ins
 export function assertChartBlocksExportable(charts: InspectedChartBlock[], options: CaptureOptions, frozen: boolean): void {
     const failures = charts.flatMap(chart => chart.language === 'chart-hands-static' && !chart.ok
         ? [chartBlockFailure(chart, chart.reason)] : []);
-    if (frozen && plotlyUsesScreenCapture(options)) {
-        const refusals = charts.flatMap(chart => chart.language === 'plotly' && !chart.ok ? [chartBlockLocation(chart, chart.reason)] : []);
+    if (frozen) {
+        for (const chart of charts) if (chart.ok && chart.slip) failures.push(L({ ko: `차트 블록에 오타가 있어 저장하지 않았다: ${chartBlockLocation(chart, chart.slip)}. 노트를 고치고 다시 시도한다.`,
+            en: `Not saved, because a chart block has a typing slip: ${chartBlockLocation(chart, chart.slip)}. Correct the note and try again.` }));
+        const refusals = charts.flatMap(chart => chart.language === 'plotly' && !chart.ok && chartBlocksSaving(chart, options) ? [chartBlockLocation(chart, chart.reason)] : []);
         if (refusals.length) {
             const locations = refusals.join(', ');
             failures.push(L({ ko: `plotly 블록을 그림으로 만들 수 없어 저장하지 않았다: ${locations}. 이 블록을 지우거나 build_chart의 staticBlock으로 바꾸고 다시 시도한다.`,

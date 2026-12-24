@@ -123,16 +123,33 @@ export function latexMathToUnicode(inner: string): string {
     return replaceScripts(replaceMacros(inner)).trim();
 }
 
-/** Dollar math without surrounding whitespace; excludes escaped dollars and currency pairs. */
-export const INLINE_MATH_PATTERN = /(?<![\\$])\$(?![$\s])((?:\\.|[^$\\\n])+?)(?<![\\\s])\$(?![$\d])/;
+const MATH_CANDIDATE = /(?<![\\$])\$(?![$\s])((?:\\.|[^$\\\n])+?)(?<![\\\s])\$(?!\$)/g;
+const AMOUNT_END = /[\d억만조천]/;
+const ONLY_COMMANDS = /^\\[A-Za-z]+(?: +\\[A-Za-z]+)*$/;
+
+/**
+ * The first inline math at or after `from`: dollars without whitespace inside, not escaped, and not in front of a digit.
+ * Text between two amounts is no math (3.94$에서 7.90$), and commands alone are math in front of a digit too ($\to$7.90).
+ */
+export function findInlineMath(text: string, from = 0): { index: number; raw: string; inner: string } | null {
+    MATH_CANDIDATE.lastIndex = from;
+    for (let match; (match = MATH_CANDIDATE.exec(text));) {
+        const { index, 0: raw, 1: inner } = match, end = index + raw.length;
+        const amounts = !/[\\^_{]/.test(inner) && (AMOUNT_END.test(text.charAt(index - 1)) ? /[가-힣]|\d$/ : /^\d.*[가-힣]/).test(inner);
+        if (!amounts && (!/\d/.test(text.charAt(end)) || ONLY_COMMANDS.test(inner))) return { index, raw, inner };
+        // The closing dollar may open the next span.
+        MATH_CANDIDATE.lastIndex = end - 1;
+    }
+    return null;
+}
 
 function convertPlainText(text: string, preserveMath = false): string {
     if (preserveMath) {
         let result = '';
         let start = 0;
-        for (const match of text.matchAll(new RegExp(INLINE_MATH_PATTERN.source, 'g'))) {
-            result += replaceMacros(text.slice(start, match.index), true) + match[0];
-            start = match.index + match[0].length;
+        for (let match; (match = findInlineMath(text, start));) {
+            result += replaceMacros(text.slice(start, match.index), true) + match.raw;
+            start = match.index + match.raw.length;
         }
         return result + replaceMacros(text.slice(start), true);
     }

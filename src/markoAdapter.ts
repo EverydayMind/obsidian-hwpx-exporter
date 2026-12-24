@@ -11,7 +11,7 @@ import { parseVariantMarker } from './template-derive/variantMarkers';
 
 import { Marked, type Tokenizer, type TokenizerExtension } from 'marked';
 import { ConversionReportCollector } from './conversionReport';
-import { INLINE_MATH_PATTERN, latexMathToUnicode } from './latexSymbols';
+import { findInlineMath, latexMathToUnicode } from './latexSymbols';
 import { decodeCapturedBlockAlt } from './renderableBlocks';
 import type {
     PandocAST,
@@ -155,10 +155,12 @@ const FOOTNOTE_DEF_EXTENSION: TokenizerExtension = {
 const MATH_INLINE_EXTENSION: TokenizerExtension = {
     name: 'mathInline',
     level: 'inline',
-    start(src: string) { return INLINE_MATH_PATTERN.exec(src)?.index; },
-    tokenizer(src: string) {
-        const match = INLINE_MATH_PATTERN.exec(src);
-        return match?.index === 0 ? { type: 'mathInline', raw: match[0], text: match[1] } : undefined;
+    start(src: string) { return findInlineMath(src)?.index; },
+    tokenizer(src: string, tokens) {
+        const previous = tokens[tokens.length - 1]?.raw ?? '';
+        const prefix = previous.slice(-1);
+        const match = findInlineMath(prefix + src, prefix.length);
+        return match?.index === prefix.length ? { type: 'mathInline', raw: match.raw, text: match.inner } : undefined;
     },
 };
 
@@ -177,7 +179,6 @@ const MATH_BLOCK_EXTENSION: TokenizerExtension = {
 
 // Longest emphasis span the lenient rule looks across; longer spans keep the default rules (bounds the scan cost).
 const LENIENT_EMPHASIS_SCAN = 4000;
-const INLINE_MATH_AT = new RegExp(INLINE_MATH_PATTERN.source, 'y');
 const charBefore = (s: string, i: number): string => {
     if (i <= 0) return '';
     const low = s.charCodeAt(i - 1);
@@ -232,6 +233,7 @@ const LENIENT_EMPHASIS_EXTENSION: TokenizerExtension = {
         if (before === opening[0]) return undefined;
         const openerBlocked = punct(first) && word(before);
         const limit = Math.min(src.length, opening.length + LENIENT_EMPHASIS_SCAN);
+        let nextMath = findInlineMath(src, opening.length);
         for (let i = opening.length; i < limit;) {
             if (src[i] === '\n') {
                 let j = i + 1;
@@ -252,9 +254,8 @@ const LENIENT_EMPHASIS_EXTENSION: TokenizerExtension = {
                 continue;
             }
             if (src[i] === '$') {
-                INLINE_MATH_AT.lastIndex = i;
-                const math = INLINE_MATH_AT.exec(src);
-                if (math) { i += math[0].length; continue; }
+                if (nextMath && nextMath.index < i) nextMath = findInlineMath(src, i);
+                if (nextMath?.index === i) { i += nextMath.raw.length; continue; }
             }
             if (src[i] === ']' && src[i + 1] === '(') {
                 i = linkDestinationEnd(src, i + 2);

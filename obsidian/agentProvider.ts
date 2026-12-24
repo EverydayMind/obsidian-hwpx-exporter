@@ -18,9 +18,9 @@ import { blankRenderableBlocks, scanRenderableBlocks } from '../src/renderableBl
 import { ConversionReportCollector, type ConversionReport } from '../src/conversionReport';
 import type { TemplateInspection } from '../src/templateInspector';
 import { hasUnboundThirdPartyCapture } from './agentCaptureGuard';
-import { chartBlockLocation, MAX_CHART_BLOCKS, plotlyUsesScreenCapture, trialPictures, type InspectedChartBlock, type TrialPictures } from './chartBlocks';
+import { chartBlockLocation, chartBlocksSaving, MAX_CHART_BLOCKS, trialPictures, type InspectedChartBlock, type TrialPictures } from './chartBlocks';
 import { sourceChartTitle } from './chartTitles';
-import { describePageEstimate, mayRunOver, readPageEstimate, type PageEstimate } from './estimatedPages';
+import { describePageEstimate, mayRunOver, overLimit, pageEstimateSentence, pagesOverText, readPageEstimate, shortenedButOver, type PageEstimate } from './estimatedPages';
 import { captureReport } from './captureReport';
 import { preflightIdentity } from './preflightIdentity';
 import { inspectionFailureReason } from './preflightTemplate';
@@ -187,6 +187,15 @@ class ToolError extends Error {
     }
 }
 
+/** The length that the user set, as the caller passed it on. */
+function pageLimit(value: unknown, locale: Locale): number | undefined {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 99) return value;
+    const L = localizer(locale);
+    throw new ToolError('INVALID_ARGUMENT', L({ ko: 'max_pages는 사용자가 정한 쪽수이며 1~99의 정수여야 한다. 사용자가 분량을 말하지 않았으면 뺀다.',
+        en: 'max_pages is the number of pages that the user set, an integer from 1 to 99. Leave it out when the user did not mention a length.' }), true);
+}
+
 const MAX_RESULT_CHARS = 8000;
 const COMMIT_TTL_MS = 10 * 60_000;
 const MAX_PREPARED = 16;
@@ -265,6 +274,7 @@ return [
             properties: {
                 path: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: '점검할 Markdown 노트의 Vault 기준 상대 경로.', en: "Vault-relative path of the Markdown note to check." }) },
                 template: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: 'get_export_options가 준 템플릿 경로 또는 목록에서 유일한 파일 이름. 생략하면 노트의 hwpx-template, 없으면 목록의 첫 템플릿으로 시험한다.', en: "A template path returned by get_export_options, or a file name unique in the list. If omitted, tests with the note's hwpx-template, or the first listed template when none is declared." }) },
+                max_pages: { type: 'integer', minimum: 1, maximum: 99, description: L({ ko: '사용자가 분량을 정했을 때만 그 쪽수를 넣는다("한 장짜리"·"1쪽"이면 1). 예상 분량이 이보다 많으면 줄일 양을 알려 준다. 사용자가 분량을 말하지 않았으면 넣지 않는다.', en: 'Only when the user set a length: that number of pages (1 for "a one-page report"). If the estimated length is over it, the result says how much to cut. Leave it out when the user did not mention a length.' }) },
             },
         },
         annotations: { readOnlyHint: true },
@@ -281,6 +291,7 @@ return [
             properties: {
                 path: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: '내보낼 Markdown 노트의 Vault 기준 상대 경로 (예: "노트.md", "100.내용/보고서.md").', en: "Vault-relative path of the Markdown note to export (e.g. \"Note.md\", \"100.Content/Report.md\")." }) },
                 template: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: 'get_export_options로 확인한 템플릿 경로 또는 목록에서 유일한 파일 이름. 생략하면 노트의 hwpx-template, 없으면 목록의 첫 번째 템플릿을 사용한다.', en: "A template path obtained from get_export_options, or a file name unique in the list. If omitted, uses the note's hwpx-template, or the first listed template when none is declared." }) },
+                max_pages: { type: 'integer', minimum: 1, maximum: 99, description: L({ ko: '사용자가 분량을 정했을 때만 그 쪽수를 넣는다("한 장짜리"·"1쪽"이면 1). 예상 분량이 이보다 많으면 저장하지 않고 줄일 양을 알려 준다. 사용자가 분량을 말하지 않았으면 넣지 않는다.', en: 'Only when the user set a length: that number of pages (1 for "a one-page report"). If the estimated length is over it, the note is not saved and the result says how much to cut. Leave it out when the user did not mention a length.' }) },
                 expected_note_sha256: { type: 'string', minLength: 12, maxLength: 64 },
                 expected_template_sha256: { type: 'string', minLength: 12, maxLength: 64 },
                 derive_from: deriveBundleInputSchema,
@@ -426,6 +437,18 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
         tools: createTools(locale),
     };
     let disposed = false;
+    // The last check of each note that did not surely fit one page. cut: the note was shortened between two checks, or a broken chart took the attention, so its length is asked about once.
+    // limit: the length the user set, as the caller said it in the last check or save. paused: the note that was not saved because of it.
+    interface PageCheck { hash: string; estimate: PageEstimate; pauses: number; cut: boolean; limit?: number; paused?: string }
+    const pageChecks = new Map<string, PageCheck>();
+    const pageKey = (note: string, template: string) => JSON.stringify([note, template]);
+    const rememberPages = (key: string, hash: string, estimate: PageEstimate | null, pauses = 0, cut = false, more: Pick<PageCheck, 'limit' | 'paused'> = {}) => {
+        pageChecks.delete(key);
+        if (!estimate || estimate.fill.length === 1 && !mayRunOver(estimate)) return;
+        const oldest = pageChecks.size < 20 ? undefined : pageChecks.keys().next().value;
+        if (oldest !== undefined) pageChecks.delete(oldest);
+        pageChecks.set(key, { hash, estimate, pauses, cut, ...more });
+    };
 
     /** Validates export_note arguments; the destination checked here is the one written. */
     const resolveExport = async (args: JsonObject): Promise<{ notePath: string; template: string; destination: string; bundle?: ReturnType<typeof validatedBundle> }> => {
@@ -499,6 +522,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             if (!ctx?.caller) throw new ToolError('INVALID_ARGUMENT', L({ ko: '저장을 요청한 호출을 확인할 수 없다.', en: "Cannot identify the caller requesting the save." }));
             if (request.captureOutputAnchors !== undefined && typeof request.captureOutputAnchors !== 'boolean') throw new ToolError('INVALID_ARGUMENT', 'Invalid output anchor request.');
             const captureOutputAnchors = request.captureOutputAnchors === true;
+            const askedLimit = request.tool === 'export_note' ? pageLimit(request.args?.max_pages, locale) : undefined;
             const target = await resolveTarget(request.tool, request.args, ctx);
             if (canonicalJson(target) !== canonicalJson(request.target)) {
                 throw new ToolError('TARGET_MISMATCH', L({ ko: '확정한 노트·템플릿·저장 경로가 지금과 다르다. 다시 준비하라.', en: "The resolved note, template or destination has changed. Prepare again." }), true);
@@ -551,6 +575,24 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 ? await templateOverrideWarnings(host, notePath, request.args.template === undefined ? undefined : template, ctx.signal) : [];
             if (!await dependenciesCurrent(host, inputDependencies)) throw new ToolError('SOURCE_CHANGED', 'Input changed during preparation.');
             if (ctx.signal?.aborted) throw new ToolError('CANCELLED', L({ ko: '저장 준비가 취소됐다.', en: "Save preparation was cancelled." }));
+            const estimate = request.tool === 'export_note' ? await readPageEstimate(bytes) : null;
+            if (!await dependenciesCurrent(host, inputDependencies)) throw new ToolError('SOURCE_CHANGED', 'Input changed during preparation.');
+            if (ctx.signal?.aborted) throw new ToolError('CANCELLED', L({ ko: '저장 준비가 취소됐다.', en: 'Save preparation was cancelled.' }));
+            if (estimate && (request.args.derive_from === undefined || askedLimit !== undefined)) {
+                const key = pageKey(notePath, template), checked = pageChecks.get(key), hash = inputDependencies[0].sha256;
+                const limit = askedLimit ?? checked?.limit, pauses = checked?.pauses ?? 0;
+                // Without a stated length only a note that was being cut is stopped: the caller may be aiming at one.
+                const over = limit !== undefined ? overLimit(estimate, limit) && checked?.paused !== hash
+                    : checked?.hash === hash ? checked.cut : !!checked && shortenedButOver(checked.estimate, estimate, checked.cut || pauses > 0);
+                if (over && pauses < 3) {
+                    // This pause counts as a check: the same note is saved by the next call, and so is any note after three pauses.
+                    rememberPages(key, hash, estimate, pauses + 1, false, limit === undefined ? {} : { limit, paused: hash });
+                    throw new ToolError('PAGES_OVER', pagesOverText(estimate, locale, limit), true);
+                }
+                // The length is accepted, and a length that was set is dealt with.
+                if (limit !== undefined) rememberPages(key, hash, estimate, 0, false, { paused: hash });
+                else if (checked?.hash === hash) Object.assign(checked, { pauses: 0, cut: false });
+            }
             const owner = ownerOf(ctx.caller);
             for (const record of prepared.values()) {
                 if (record.state === 'open' && record.owner === owner && record.shown.destination === target.destination) {
@@ -575,7 +617,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 ],
                 providerInternalWrites,
                 report: {
-                    summary: decomposition ? [L({ ko: '샘플 분해 저장: 텍스트 MD 1개 + 템플릿 HWPX 1개.', en: "Save sample decomposition: one text MD file + one template HWPX file." })] : [L({ ko: `노트 ${notePath}을(를) 템플릿 ${template}로 변환한 새 파일을 만든다.`, en: `Note ${notePath} with template ${template}: create a new converted file.` }), ...(request.tool === 'export_note' && (report?.chartPictures ?? 0) > 0 ? [L({ ko: `차트 ${report?.chartPictures}개를 그림으로 넣는다.`, en: `Chart pictures in the document: ${report?.chartPictures}.` })] : [])],
+                    summary: decomposition ? [L({ ko: '샘플 분해 저장: 텍스트 MD 1개 + 템플릿 HWPX 1개.', en: "Save sample decomposition: one text MD file + one template HWPX file." })] : [L({ ko: `노트 ${notePath}을(를) 템플릿 ${template}로 변환한 새 파일을 만든다.`, en: `Note ${notePath} with template ${template}: create a new converted file.` }), ...(request.tool === 'export_note' && (report?.chartPictures ?? 0) > 0 ? [L({ ko: `차트 ${report?.chartPictures}개를 그림으로 넣는다.`, en: `Chart pictures in the document: ${report?.chartPictures}.` })] : []), ...(estimate ? [pageEstimateSentence(estimate, 0, locale)] : [])],
                     warnings: [...templateWarnings.map((warning) => '- ' + warning.message), ...warningLines(report).slice(0, 20).map((line) => line.slice(0, 300))],
                     ...(derivation ? { derivation: derivation as JsonObject } : {}),
                     ...(derivationHash ? { derivation_sha256: derivationHash } : {}),
@@ -840,7 +882,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     ...(templates.length > MAX_LISTED ? [moreLine] : []),
                     ...(truncated ? [L({ ko: `칸 이름은 앞 ${fieldLimit}개 템플릿만 적었다.`, en: `Fields are listed for the first ${fieldLimit} templates only.` })] : []),
                     ...(anyShown ? [fieldsNoteLine] : []),
-                    ...(onePageValues.some(value => value !== null) ? [L({ ko: "요청에 '1쪽'·'한 장'처럼 분량이 있으면 '1쪽이면' 값을 보고 서식을 고르고 초안부터 그 글자 수 안에서 쓴다(제목과 소제목 셋은 뺀 어림). 분량을 정하지 않은 요청이면 이 값을 보지 말고 분량을 줄이지 않는다.", en: 'If the request sets a length such as one page, use the "one page" values to choose the template and write the first draft within that many words (an estimate without the title and three headings). If the request sets no length, ignore these values and do not shorten the note.' })] : []),
+                    ...(onePageValues.some(value => value !== null) ? [L({ ko: "요청에 '1쪽'·'한 장'처럼 분량이 있으면 '1쪽이면' 값을 보고 서식을 고르고 초안부터 그 글자 수 안에서 쓴다(제목과 소제목 셋은 뺀 어림). 점검과 저장에는 그 쪽수를 max_pages로 넣는다. 분량을 정하지 않은 요청이면 이 값을 보지 말고 분량을 줄이지 않는다.", en: 'If the request sets a length such as one page, use the "one page" values to choose the template and write the first draft within that many words (an estimate without the title and three headings), and give that number of pages as max_pages to the check and the export. If the request sets no length, ignore these values and do not shorten the note.' })] : []),
                     outputLine,
                     optionsLine,
                 ];
@@ -869,6 +911,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
         },
         async check_export(args, signal): Promise<AgentToolResult> {
             signal?.throwIfAborted();
+            const askedLimit = pageLimit(args.max_pages, locale);
             const notePath = normalizeNotePath(args.path);
             if (!/\.md$/i.test(notePath)) throw new ToolError('UNSUPPORTED_FORMAT', L({ ko: 'Markdown 노트(.md)만 내보낼 수 있다.', en: "Only Markdown notes (.md) can be exported." }));
             const note = await host.readNote(notePath);
@@ -888,8 +931,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             const staticCount = chartBlocks?.filter(chart => chart.language === 'chart-hands-static').length ?? legacyStatic.length;
             const staticAvailable = chartBlocks ? true : host.staticChartAvailable?.() ?? null;
             const unboundCapture = hasUnboundThirdPartyCapture(chartBlocks ? rest : stripped, options);
-            const plotlyScreen = plotlyUsesScreenCapture(options);
-            const blocksSaving = (chart: InspectedChartBlock) => !chart.ok && (chart.language === 'chart-hands-static' || plotlyScreen);
+            const blocksSaving = (chart: InspectedChartBlock) => chartBlocksSaving(chart, options);
             const chartBlocked = chartBlocks ? chartBlocks.some(blocksSaving) : staticCount > 10 || (staticCount > 0 && staticAvailable === false);
             const agentExportBlocked = unboundCapture || chartBlocked;
             const { content } = parseMarkdownStringWithFrontmatter(note.markdown);
@@ -967,6 +1009,15 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             if (unboundCapture) preflightReport.add('render_capture_unbound', L({ ko: '타사 렌더 입력을 결속할 수 없어 에이전트 저장 준비가 차단됩니다', en: "Agent save preparation is blocked because third-party rendering inputs cannot be bound" }));
             if (report) preflightReport.merge(report);
             report = preflightReport.toJSON();
+            const key = pageKey(notePath, template), before = pageChecks.get(key), hash = note.sha256 ?? sha256(note.markdown);
+            const limit = askedLimit ?? before?.limit, limited = limit === undefined ? {} : { limit, paused: before?.paused };
+            if (agentExportBlocked) {
+                // A chart that blocks saving was measured as code; the check before it still counts.
+                if (pageEstimate && pageEstimate.fill.length > 1) rememberPages(key, hash, before?.estimate ?? pageEstimate, before?.pauses, true, limited);
+            } else {
+                const cut = !!before && !!pageEstimate && (before.hash === hash ? before.cut : shortenedButOver(before.estimate, pageEstimate, before.cut || before.pauses > 0));
+                rememberPages(key, hash, pageEstimate, cut || limit !== undefined ? before?.pauses : 0, cut, limited);
+            }
 
             // Template typos silently fall back, so they are worth an agent's attention.
             if (!inspectedFrozenTemplate) {
@@ -987,8 +1038,9 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 ...(drawable.length ? [L({ ko: `- 저장할 때 차트 ${drawable.length}개를 그린다. 이 점검에서는 그리지 않았다.`,
                     en: `- Charts to render when saving: ${drawable.length}. This check did not render them.` })] : []),
                 ...chartBlocks.flatMap(chart => {
-                    if (chart.ok) return [];
-                    const location = chartBlockLocation(chart, chart.reason);
+                    const reason = chart.ok ? chart.slip : chart.reason;
+                    if (reason === undefined) return [];
+                    const location = chartBlockLocation(chart, reason);
                     return [blocksSaving(chart)
                         ? L({ ko: `- ${chart.language} ${location}: 저장이 차단된다.`, en: `- ${chart.language} at ${location}: blocks saving.` })
                         : L({ ko: `- ${chart.language} ${location}: 코드 글자로 남는다.`, en: `- ${chart.language} at ${location}: stays as code.` })];
@@ -1012,10 +1064,16 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     : []),
             ];
             const lines = [
-                pageEstimate && pageEstimate.fill.length > 1
+                pageEstimate && limit !== undefined
+                    ? overLimit(pageEstimate, limit, omitted.length > 0)
+                        ? L({ ko: `점검만 했습니다. 파일은 아직 만들지 않았습니다. 예상 분량이 정한 분량(max_pages ${limit}쪽)을 넘거나 넘을 수 있습니다. 노트를 그에 맞게 줄이고, 그다음 export_note를 호출하세요.`,
+                            en: `This was only a check. No file has been created yet. The estimated length is over the length that was set (max_pages ${limit}) or may run over it. Cut the note to fit, and then call export_note.` })
+                        : L({ ko: `점검만 했습니다. 파일은 아직 만들지 않았습니다. 예상 분량이 정한 분량(max_pages ${limit}쪽)에 듭니다. 만들려면 export_note를 호출하세요.`,
+                            en: `This was only a check. No file has been created yet. The estimated length is within the length that was set (max_pages ${limit}). Call export_note to create the file.` })
+                    : pageEstimate && pageEstimate.fill.length > 1
                     // "To create it, call export_note" would read as the next step even when the user asked for one page.
-                    ? L({ ko: '점검만 했습니다. 파일은 아직 만들지 않았습니다. 사용자가 분량(예: 한 장, 1쪽)을 정했으면 아래 예상 분량이 그에 맞을 때까지 노트를 고치고, 그다음 export_note를 호출하세요.',
-                        en: 'This was only a check. No file has been created yet. If the user set a length (for example one page), edit the note until the estimated length below meets it, and then call export_note.' })
+                    ? L({ ko: '점검만 했습니다. 파일은 아직 만들지 않았습니다. 사용자가 분량(예: 한 장, 1쪽)을 정했으면 아래 예상 분량이 그에 맞을 때까지 노트를 고치고, 그다음 export_note를 max_pages와 함께 호출하세요.',
+                        en: 'This was only a check. No file has been created yet. If the user set a length (for example one page), edit the note until the estimated length below meets it, and then call export_note with max_pages.' })
                     : pageEstimate && omitted.length === 0 && mayRunOver(pageEstimate)
                     ? L({ ko: '점검만 했습니다. 파일은 아직 만들지 않았습니다. 사용자가 분량(예: 한 장, 1쪽)을 정했으면 마지막 쪽이 거의 차서 넘칠 수 있으니 노트를 두 줄쯤 더 줄이고, 그다음 export_note를 호출하세요.',
                         en: 'This was only a check. No file has been created yet. If the user set a length (for example one page), the last page is almost full and may run over, so cut about two more lines from the note, and then call export_note.' })
@@ -1025,7 +1083,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     ? L({ ko: `변환 시험: 실패 — ${failure}`, en: `Trial conversion: failed — ${failure}` })
                     : L({ ko: `변환 시험: 성공 · HWPX ${bytes.toLocaleString('en-US')}바이트 (Vault에는 아무것도 만들지 않았다)`, en: `Trial conversion: succeeded · HWPX ${bytes.toLocaleString('en-US')} bytes (nothing was created in the Vault)` }),
                 L({ ko: `구성: 제목 ${shape.headings.reduce((sum, count) => sum + count, 0)}${headings ? `(${headings})` : ''} · 문단 ${shape.paragraphs} · 표 ${shape.tables} · 목록 ${shape.lists} · 인용 ${shape.quotes} · 코드 블록 ${codeBlocks} · 그림 ${shape.images.length}`, en: `Structure: headings ${shape.headings.reduce((sum, count) => sum + count, 0)}${headings ? `(${headings})` : ''} · Paragraphs ${shape.paragraphs} · Tables ${shape.tables} · Lists ${shape.lists} · Quotes ${shape.quotes} · Code blocks ${codeBlocks} · Images ${shape.images.length}` }),
-                ...(pageEstimate ? [describePageEstimate(pageEstimate, omitted.length, locale)] : []),
+                ...(pageEstimate ? [describePageEstimate(pageEstimate, omitted.length, locale, limit)] : []),
                 ...(titlePreview === undefined ? [] : [L({ ko: `- 노트의 첫 제목을 서식의 제목 칸에 넣고 본문에는 쓰지 않는다: ${titlePreview}`, en: `- The note's first heading fills the template's title box and is not repeated in the body: ${titlePreview}` })]),
                 ...(typedHeadingNumbersOmitted > 0 ? [L({
                     ko: `- 서식이 제목에 번호를 매기므로, 노트의 제목 ${typedHeadingNumbersOmitted}개 앞에 적은 번호는 빼고 넣는다.`,
@@ -1111,6 +1169,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
         dispose() {
             disposed = true;
             prepared.clear();
+            pageChecks.clear();
         },
     };
 }
