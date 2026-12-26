@@ -1,5 +1,5 @@
 import { decompositionBundleInputSchema } from './documentJobInputSchemas';
-import type { ExportProviderHost, ExportTarget } from './agentProvider';
+import type { ExportProviderHost, NewFileTarget } from './agentProvider';
 import { deriveTemplate, getDerivationReport, DERIVATION_MARKERS } from '../src/template-derive/derive';
 import { byteDigest } from '../src/template-derive/digest';
 
@@ -52,7 +52,7 @@ export function mergeDependencies(dependencies: readonly InputDependency[]): Inp
   }
   return [...byPath].map(([path, sha256]) => ({ path, sha256 }));
 }
-export async function resolveDerivation(host: ExportProviderHost, args: JsonObject): Promise<ExportTarget> {
+export async function resolveDerivation(host: ExportProviderHost, args: JsonObject): Promise<NewFileTarget> {
   const required = ['sample_path', 'expected_sample_sha256', 'profile_path', 'expected_profile_sha256', 'output_path'];
   if (Object.keys(args).length !== required.length || required.some(key => !(key in args))) throw new DeriveProviderError('INVALID_ARGUMENT', `Exact derivation arguments required. Missing: ${required.filter(key => !(key in args)).join(', ') || '(none)'}. Use exactly: ${required.join(', ')}.`);
   const sample = userPath(args.sample_path), profile = userPath(args.profile_path), output = userPath(args.output_path);

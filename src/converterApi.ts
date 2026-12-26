@@ -17,6 +17,7 @@ import type { ImageAssetResolver, ImagePathResolver } from './types';
 import { SecurityError } from './exceptions';
 import { ConversionReportCollector, type ConversionReport } from './conversionReport';
 import { mapOutsideCode } from './markdownCode';
+import { scanRenderableBlocks } from './renderableBlocks';
 import type { SelectionObserver } from './selectionObservation';
 
 export interface ConvertOptions {
@@ -48,8 +49,17 @@ function applyTitlePlaceholder(mdContent: string, inputPath: string | null | und
     return mapOutsideCode(mdContent, (text) => text.split('{{title}}').join(title));
 }
 
+/** Code blocks that Obsidian or a plugin shows as a result: a table, a list or a control. */
+const LIVE_BLOCKS = ['dataview', 'dataviewjs', 'tasks', 'base', 'query', 'button',
+    'datacorejs', 'datacorejsx', 'datacorets', 'datacoretsx',
+    'meta-bind', 'meta-bind-button', 'meta-bind-embed', 'meta-bind-js-view'];
+
 /** Obsidian syntax the converter does not render yet, reported because it stays as literal text. */
 function findLiteralSyntax(markdown: string, report: ConversionReportCollector): void {
+    for (const block of scanRenderableBlocks(markdown, { languages: LIVE_BLOCKS, includeSvgFiles: false })) {
+        report.add('live_block', L({ ko: '화면에서만 결과를 보이는 블록이 질의 글자 그대로 들어감(결과는 들어가지 않음)',
+            en: 'A block that shows its result only on screen is written as its query text (the result is not included)' }), block.hint);
+    }
     const message = L({ ko: '지원하지 않는 Obsidian 문법이 글자 그대로 남음', en: "Unsupported Obsidian syntax remains as literal text" });
     mapOutsideCode(maskHtmlCommentsForLiteralSyntax(markdown), (text) => {
         // Image embeds have already been rewritten by the plugin; remaining embeds stay literal.

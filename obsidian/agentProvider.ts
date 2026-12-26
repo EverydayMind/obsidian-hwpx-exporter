@@ -12,6 +12,8 @@ import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { parseMarkdownStringWithFrontmatter } from '../src/frontmatterParser';
 import { MarkoToPandocAdapter } from '../src/markoAdapter';
+import { getPlainText } from '../src/hwpx/inlineText';
+import type { PandocInline } from '../src/types';
 import { rewriteObsidianImageEmbeds } from '../src/obsidianImageEmbeds';
 import { stripObsidianComments } from '../src/obsidianComments';
 import { blankRenderableBlocks, scanRenderableBlocks } from '../src/renderableBlocks';
@@ -20,7 +22,8 @@ import type { TemplateInspection } from '../src/templateInspector';
 import { hasUnboundThirdPartyCapture } from './agentCaptureGuard';
 import { chartBlockLocation, chartBlocksSaving, MAX_CHART_BLOCKS, trialPictures, type InspectedChartBlock, type TrialPictures } from './chartBlocks';
 import { sourceChartTitle } from './chartTitles';
-import { describePageEstimate, mayRunOver, overLimit, pageEstimateSentence, pagesOverText, readPageEstimate, shortenedButOver, type PageEstimate } from './estimatedPages';
+import { queryReport, queryResultLines, type AnsweredQueries, type QueryAnswer } from './queryBlocks';
+import { MOST_PAGES, textSections, describePageEstimate, mayRunOver, overLimit, overLimitSentence, pageEstimateSentence, pagesOverText, readPageEstimate, shortenedButOver, type PageEstimate } from './estimatedPages';
 import { captureReport } from './captureReport';
 import { preflightIdentity } from './preflightIdentity';
 import { inspectionFailureReason } from './preflightTemplate';
@@ -35,6 +38,7 @@ import { loadNoteTemplate, trialTemplate, templateOverrideWarnings } from './tem
 import { sameVersion, shortHash } from './inputHash';
 import { resolveDecompositionSave, prepareDecompositionSave, assertDecompositionPathsFree, executeDecompositionSave, type PreparedDecompositionFile } from './decompositionSave';
 import { inspectDeriveStructure } from '../src/template-derive/structure';
+import { OwnOutputs } from './ownOutput';
 
 /**
  * Agent facade (agentinterop v1). An agent host discovers this object on the
@@ -43,8 +47,10 @@ import { inspectDeriveStructure } from '../src/template-derive/structure';
  * only report. export_note creates a new .hwpx in the Vault, so it is a commit-effect
  * tool: the host fixes the target (resolveTarget), lets this provider prepare the exact
  * bytes in memory (commit.prepare), asks a person, checkpoints, and only then lets it
- * write (commit.execute). It never replaces an existing file and never writes under a
- * hidden folder (.obsidian, .trash, ...).
+ * write (commit.execute). It never writes under a hidden folder (.obsidian, .trash, ...)
+ * and never replaces an existing file, with one exception that no tool argument can ask
+ * for: the host may name an export this plugin wrote for the same conversation, and it is
+ * replaced as long as it still holds the bytes that were written (CommitContext.replaceOutput).
  */
 export const AGENT_CAPABILITY_PROVIDER = Symbol.for('dev.agentinterop.capability-provider');
 export const PROVIDERS_CHANGED_EVENT = 'agentinterop:providers-changed';
@@ -67,7 +73,7 @@ export interface AgentCapabilityProvider {
     describeAssets(): AssetsDescriptor;
     readAsset(request: unknown): ReadAssetResult;
     callTool(name: string, args: JsonObject, ctx?: { signal?: AbortSignal }): Promise<AgentToolResult>;
-    /** Fixes the file a commit tool would create, without changing anything. */
+    /** Fixes the file a commit tool would write, without changing anything. */
     resolveTarget(name: string, args: JsonObject, ctx?: CommitContext): Promise<ExportTarget>;
     readonly commit: {
         prepare(request: { tool: string; args: JsonObject; target: unknown; captureOutputAnchors?: boolean }, ctx?: CommitContext): Promise<CommitPreparation>;
@@ -80,18 +86,33 @@ export interface AgentCapabilityProvider {
 
 // agentinterop v1 commit effect (the host's commitProtocol.ts is the reference).
 export interface Caller { pluginId?: string; conversationId?: string; runId?: string; turnId?: string }
-export interface CommitContext { caller?: Caller; signal?: AbortSignal }
-export interface ExportTarget { kind: 'new'; destination: string; template: { path: string; sha256: string } }
+export interface CommitContext {
+    caller?: Caller;
+    signal?: AbortSignal;
+    /** Set by the host itself, never from tool arguments: the file at the destination is this earlier export and may be replaced. */
+    replaceOutput?: { sha256: string };
+}
+type TemplateIdentity = { path: string; sha256: string };
+export interface NewFileTarget { kind: 'new'; destination: string; template: TemplateIdentity }
+/** An earlier export that still holds the bytes that were written; they are its identity. */
+interface OwnFileTarget {
+    kind: 'existing';
+    document: { path: string; sessionId: string; incarnation: string; documentEpoch: string };
+    revision: number;
+}
+export type ExportTarget = NewFileTarget | OwnFileTarget;
 type FileEntry = {
-    kind: 'file'; path: string; op: 'create'; role: 'primary' | 'derived';
-    sha256Before: null; sha256Expected: string; sizeBytes: number;
+    kind: 'file'; path: string; op: 'create' | 'modify'; role: 'primary' | 'derived';
+    sha256Before: string | null; sha256Expected: string; sizeBytes: number;
 };
 type FolderEntry = { kind: 'folder'; path: string; op: 'create'; role: 'folder'; existedBefore: false };
 type WriteEntry = FileEntry | FolderEntry;
 export interface CommitPreparation {
     preparationId: string;
-    mode: 'create';
-    template: { path: string; sha256: string };
+    mode: 'create' | 'overwrite';
+    /** Of a new file only. The protocol has no place for it beside a source; every preparation names it in saveOptions.inputDependencies. */
+    template?: TemplateIdentity;
+    source?: OwnFileTarget['document'] & { revision: number; baseHash: string };
     destination: string;
     format: string;
     saveOptions: JsonObject;
@@ -172,6 +193,8 @@ export interface ExportProviderHost {
     missingFolders(vaultPath: string): string[];
     /** Creates the folders, then the new file. Fails rather than overwriting. */
     writeNew(vaultPath: string, bytes: Uint8Array, folders: string[]): Promise<void>;
+    /** Replaces the bytes of an existing file. Called only for an earlier export that was read again just before. */
+    replaceFile?(vaultPath: string, bytes: Uint8Array): Promise<void>;
     /** Current bytes of a Vault file, or null when there is none. */
     readBytes(vaultPath: string): Promise<Uint8Array | null>;
     /** Optional bounded read, required for saved-anchor queries. */
@@ -179,6 +202,8 @@ export interface ExportProviderHost {
     /** Whether the data-only chart renderer is currently available. */
     staticChartAvailable?(): boolean;
     chartBlocks?(markdown: string): InspectedChartBlock[] | null;
+    /** Dataview results in place of their queries; the same `answers` are not asked again. */
+    answerQueries?(markdown: string, notePath: string, answers: Map<string, QueryAnswer>, signal?: AbortSignal): Promise<AnsweredQueries>;
 }
 
 class ToolError extends Error {
@@ -190,7 +215,7 @@ class ToolError extends Error {
 /** The length that the user set, as the caller passed it on. */
 function pageLimit(value: unknown, locale: Locale): number | undefined {
     if (value === undefined || value === null) return undefined;
-    if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 99) return value;
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MOST_PAGES) return value;
     const L = localizer(locale);
     throw new ToolError('INVALID_ARGUMENT', L({ ko: 'max_pages는 사용자가 정한 쪽수이며 1~99의 정수여야 한다. 사용자가 분량을 말하지 않았으면 뺀다.',
         en: 'max_pages is the number of pages that the user set, an integer from 1 to 99. Leave it out when the user did not mention a length.' }), true);
@@ -283,7 +308,7 @@ return [
     {
         name: 'export_note',
         title: L({ ko: 'HWPX 내보내기 실행', en: "Export to HWPX" }),
-        description: L({ ko: 'Markdown 노트를 한글(HWPX) 문서로 내보내어 Vault에 새 .hwpx 파일을 생성한다. template을 생략하면 노트의 hwpx-template, 없으면 첫 템플릿을 쓴다. outputPath로 저장 위치를 지정할 수 있다. derive_from과 expected_* 인자는 다른 도구 결과가 준 값을 그대로 옮길 때만 넣고, 직접 지어내지 않는다.', en: "Exports a Markdown note as a Hangul (HWPX) document, creating a new .hwpx file in the Vault. If template is omitted, uses the note's hwpx-template or the first template when none is declared. Set outputPath to choose the destination. Include derive_from and expected_* arguments only when copying values exactly from another tool result; never invent them." }),
+        description: L({ ko: 'Markdown 노트를 한글(HWPX) 문서로 내보내어 Vault에 새 .hwpx 파일을 생성한다. 노트의 dataview 표·목록은 내보낼 때의 결과로 바뀌어 들어간다. template을 생략하면 노트의 hwpx-template, 없으면 첫 템플릿을 쓴다. outputPath로 저장 위치를 지정할 수 있다. derive_from과 expected_* 인자는 다른 도구 결과가 준 값을 그대로 옮길 때만 넣고, 직접 지어내지 않는다.', en: "Exports a Markdown note as a Hangul (HWPX) document, creating a new .hwpx file in the Vault. Dataview tables and lists in the note go in as their results at export time. If template is omitted, uses the note's hwpx-template or the first template when none is declared. Set outputPath to choose the destination. Include derive_from and expected_* arguments only when copying values exactly from another tool result; never invent them." }),
         inputSchema: {
             type: 'object',
             additionalProperties: false,
@@ -307,7 +332,7 @@ return [
 
 function instructions(locale: Locale): string {
     const L = localizer(locale);
-    return L({ ko: 'Markdown 노트를 한글(HWPX) 문서로 내보내는 HWPX Exporter 도구다. get_export_options로 사용 가능한 템플릿 목록과 설정을 확인하고, 필요 시 check_export로 사전 점검을 수행하며, export_note로 Markdown 노트를 .hwpx 파일로 실제 내보내기/생성한다. export_note는 사람이 승인해야 새 파일을 만들고, 이미 있는 파일은 덮어쓰지 않는다.', en: "HWPX Exporter tools export Markdown notes as Hangul (HWPX) documents. Use get_export_options to check available templates and settings, check_export for a preflight check when needed, and export_note to export a Markdown note and create a .hwpx file. export_note creates a new file only after a person approves and never overwrites an existing file." });
+    return L({ ko: 'Markdown 노트를 한글(HWPX) 문서로 내보내는 HWPX Exporter 도구다. get_export_options로 사용 가능한 템플릿 목록과 설정을 확인하고, 필요 시 check_export로 사전 점검을 수행하며, export_note로 Markdown 노트를 .hwpx 파일로 실제 내보내기/생성한다. export_note는 사람이 승인해야 새 파일을 만들고, 이미 있는 파일은 덮어쓰지 않는다. 샘플 서식 재사용 작업이 이 플러그인으로 만든 문서를 고쳐 다시 만들 때만, 만든 뒤 바뀌지 않은 그 파일을 사람의 승인을 받아 바꿔 쓴다.', en: "HWPX Exporter tools export Markdown notes as Hangul (HWPX) documents. Use get_export_options to check available templates and settings, check_export for a preflight check when needed, and export_note to export a Markdown note and create a .hwpx file. export_note creates a new file only after a person approves and never overwrites an existing file. Only a job that reuses a sample's format and makes a corrected version of a document it made with this plugin replaces that file, after a person approves and only while it has not changed since it was made." });
 }
 
 /** Sorted-key JSON: equal to RFC 8785 for the strings, integers and arrays used here, so the host recomputes the same digest. */
@@ -328,6 +353,7 @@ const ownerOf = (caller: Caller): string => JSON.stringify([caller.pluginId ?? '
 
 interface NoteShape {
     headings: number[];
+    headingTexts: { text: string; level: number }[];
     paragraphs: number;
     tables: number;
     lists: number;
@@ -341,6 +367,7 @@ interface NoteShape {
 function shapeOf(ast: unknown): NoteShape {
     const shape: NoteShape = {
         headings: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        headingTexts: [],
         paragraphs: 0,
         tables: 0,
         lists: 0,
@@ -360,6 +387,7 @@ function shapeOf(ast: unknown): NoteShape {
             case 'Header': {
                 const level = Array.isArray(c) && typeof c[0] === 'number' ? c[0] : 1;
                 shape.headings[Math.min(9, Math.max(1, level)) - 1] += 1;
+                shape.headingTexts.push({ level, text: getPlainText(Array.isArray(c) ? c[2] as PandocInline[] : [], true).trim().replace(/\s+/g, ' ') });
                 break;
             }
             case 'Para': shape.paragraphs += 1; break;
@@ -438,11 +466,12 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
     };
     let disposed = false;
     // The last check of each note that did not surely fit one page. cut: the note was shortened between two checks, or a broken chart took the attention, so its length is asked about once.
-    // limit: the length the user set, as the caller said it in the last check or save. paused: the note that was not saved because of it.
-    interface PageCheck { hash: string; estimate: PageEstimate; pauses: number; cut: boolean; limit?: number; paused?: string }
+    // limit: the length the user set, as the caller said it in the last check or save. paused: that length and the note that was asked about, or saved, under it.
+    // chat: the conversation that was asked; a check does not tell its own.
+    interface PageCheck { hash: string; estimate: PageEstimate; pauses: number; cut: boolean; limit?: number; paused?: string; chat?: string }
     const pageChecks = new Map<string, PageCheck>();
     const pageKey = (note: string, template: string) => JSON.stringify([note, template]);
-    const rememberPages = (key: string, hash: string, estimate: PageEstimate | null, pauses = 0, cut = false, more: Pick<PageCheck, 'limit' | 'paused'> = {}) => {
+    const rememberPages = (key: string, hash: string, estimate: PageEstimate | null, pauses = 0, cut = false, more: Pick<PageCheck, 'limit' | 'paused' | 'chat'> = {}) => {
         pageChecks.delete(key);
         if (!estimate || estimate.fill.length === 1 && !mayRunOver(estimate)) return;
         const oldest = pageChecks.size < 20 ? undefined : pageChecks.keys().next().value;
@@ -450,8 +479,17 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
         pageChecks.set(key, { hash, estimate, pauses, cut, ...more });
     };
 
+    const ownOutputs = new OwnOutputs();
+    /** The bytes at the path, when they are the earlier export that the host asked to have replaced. */
+    const ownOutputAt = async (path: string, ctx?: CommitContext): Promise<string | null> => {
+        const wanted = ctx?.replaceOutput?.sha256;
+        if (typeof wanted !== 'string' || !ctx?.caller || !host.replaceFile || !ownOutputs.has(ctx.caller, path, wanted)) return null;
+        const bytes = await host.readBytes(path);
+        return bytes && sha256(bytes) === wanted ? wanted : null;
+    };
+
     /** Validates export_note arguments; the destination checked here is the one written. */
-    const resolveExport = async (args: JsonObject): Promise<{ notePath: string; template: string; destination: string; bundle?: ReturnType<typeof validatedBundle> }> => {
+    const resolveExport = async (args: JsonObject, ctx?: CommitContext): Promise<{ notePath: string; template: string; destination: string; replaces: string | null; bundle?: ReturnType<typeof validatedBundle> }> => {
         const notePath = normalizeNotePath(args.path);
         if (!/\.md$/i.test(notePath)) throw new ToolError('UNSUPPORTED_FORMAT', L({ ko: 'Markdown 노트(.md)만 내보낼 수 있다.', en: "Only Markdown notes (.md) can be exported." }));
         const note = await host.readNote(notePath);
@@ -477,12 +515,15 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
         if (target.split('/').some((part) => part.startsWith('.'))) {
             throw new ToolError('INVALID_ARGUMENT', L({ ko: `숨김 폴더나 숨김 파일에는 내보낼 수 없다: ${target}`, en: `Cannot export to hidden folders or files: ${target}` }), true);
         }
-        if (host.exists(target)) {
-            throw new ToolError('ALREADY_EXISTS', L({ ko: `이미 있는 파일은 덮어쓰지 않는다: ${target}. 다른 outputPath를 지정하라.`, en: `Existing files are never overwritten: ${target}. Specify a different outputPath.` }), true);
+        const taken = host.exists(target), replaces = taken ? await ownOutputAt(target, ctx) : null;
+        if (taken && !replaces) {
+            throw new ToolError('ALREADY_EXISTS', ctx?.replaceOutput
+                ? L({ ko: `앞서 만든 그대로인 파일인지 확인할 수 없어 바꿔 쓰지 않았다: ${target}. 다른 outputPath를 지정하라.`, en: `Not replaced, because it cannot be confirmed that this is the unchanged earlier export: ${target}. Specify a different outputPath.` })
+                : L({ ko: `이미 있는 파일은 덮어쓰지 않는다: ${target}. 다른 outputPath를 지정하라.`, en: `Existing files are never overwritten: ${target}. Specify a different outputPath.` }), true);
         }
 
         if (bundle) await readBoundBytes(host, bundle.sample_path, bundle.expected_sample_sha256);
-        return { notePath, template, destination: target, ...(bundle ? { bundle } : {}) };
+        return { notePath, template, destination: target, replaces, ...(bundle ? { bundle } : {}) };
     };
 
     const prepared = new Map<string, {
@@ -490,19 +531,27 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
         bytes: Uint8Array;
         owner: string;
         state: 'open' | 'executed' | 'dropped';
+        /** An export_note file, which a later export of the same conversation may replace. */
+        exported: boolean;
         receipt?: CommitReceipt;
         outputAnchors?: SavedOutputAnchorEvidence;
         decompositionFiles?: PreparedDecompositionFile[];
     }>();
 
-    const resolveTarget = async (name: string, args: JsonObject, ctx?: CommitContext): Promise<ExportTarget> => {
+    /** What a commit tool would write, and the template it is made with. */
+    const resolveSave = async (name: string, args: JsonObject, ctx?: CommitContext): Promise<{ target: ExportTarget; destination: string; template: TemplateIdentity; replaces: string | null }> => {
+        const created = (target: NewFileTarget) => ({ target, destination: target.destination, template: target.template, replaces: null });
         if (disposed) throw new ToolError('DISPOSED', L({ ko: '플러그인이 종료됐다.', en: "The plugin has been disposed." }));
         if (ctx?.signal?.aborted) throw new ToolError('CANCELLED', L({ ko: '대상 확인이 취소됐다.', en: "Target resolution was cancelled." }));
-        if (name === 'derive_template') return 'derive_from' in args ? (await resolveDecompositionSave(host, args)).target : resolveDerivation(host, args);
+        if (name === 'derive_template') return created('derive_from' in args ? (await resolveDecompositionSave(host, args)).target : await resolveDerivation(host, args));
         if (name !== 'export_note') throw new ToolError('UNKNOWN_TOOL', L({ ko: `저장 도구가 아니다: ${name}`, en: `Not a commit tool: ${name}` }));
-        const { template, destination, bundle } = await resolveExport(args ?? {});
-        return { kind: 'new', destination, template: { path: template, sha256: bundle?.expected_sample_sha256 ?? await host.templateHash(template) } };
+        const { template: path, destination, replaces, bundle } = await resolveExport(args ?? {}, ctx);
+        const template = { path, sha256: bundle?.expected_sample_sha256 ?? await host.templateHash(path) };
+        if (!replaces) return created({ kind: 'new', destination, template });
+        // The same bytes give the same target, so the host can compare it again after the approval.
+        return { target: { kind: 'existing', document: { path: destination, sessionId: 'export', incarnation: replaces, documentEpoch: replaces }, revision: 0 }, destination, template, replaces };
     };
+    const resolveTarget = async (name: string, args: JsonObject, ctx?: CommitContext): Promise<ExportTarget> => (await resolveSave(name, args, ctx)).target;
 
     const notWritten = (record: { shown: CommitPreparation }, ticketId: string, code: string, message: string): CommitReceipt => ({
         preparationId: record.shown.preparationId,
@@ -523,8 +572,8 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             if (request.captureOutputAnchors !== undefined && typeof request.captureOutputAnchors !== 'boolean') throw new ToolError('INVALID_ARGUMENT', 'Invalid output anchor request.');
             const captureOutputAnchors = request.captureOutputAnchors === true;
             const askedLimit = request.tool === 'export_note' ? pageLimit(request.args?.max_pages, locale) : undefined;
-            const target = await resolveTarget(request.tool, request.args, ctx);
-            if (canonicalJson(target) !== canonicalJson(request.target)) {
+            const target = await resolveSave(request.tool, request.args, ctx);
+            if (canonicalJson(target.target) !== canonicalJson(request.target)) {
                 throw new ToolError('TARGET_MISMATCH', L({ ko: '확정한 노트·템플릿·저장 경로가 지금과 다르다. 다시 준비하라.', en: "The resolved note, template or destination has changed. Prepare again." }), true);
             }
             let bytes: Uint8Array, notePath: string, template: string;
@@ -540,7 +589,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 const prepared = await prepareDerivation(host, request.args, ctx.signal);
                 bytes = prepared.bytes; derivation = prepared.report; notePath = prepared.notePath; template = target.template.path; inputDependencies = prepared.inputDependencies;
             } else if (request.args.derive_from !== undefined) {
-                const resolved = await resolveExport(request.args); notePath = resolved.notePath; template = resolved.template;
+                const resolved = await resolveExport(request.args, ctx); notePath = resolved.notePath; template = resolved.template;
                 const bundle = resolved.bundle; if (!bundle || !host.renderDerived) throw new ToolError('INVALID_ARGUMENT', 'Derived rendering unavailable.');
                 const noteHash = request.args.expected_note_sha256;
                 if (typeof noteHash !== 'string' || !/^[a-f0-9]{64}$/.test(noteHash)) throw new ToolError('INVALID_ARGUMENT', 'Bound note SHA-256 required.');
@@ -554,7 +603,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 providerInternalWrites = rendered.providerInternalWrites;
                 if (captureOutputAnchors) { try { outputAnchors = copyOutputAnchorEvidence(rendered.outputAnchors, sha256(bytes)); } catch { outputAnchors = null; } }
             } else {
-                const resolved = await resolveExport(request.args ?? {}); notePath = resolved.notePath; template = resolved.template;
+                const resolved = await resolveExport(request.args ?? {}, ctx); notePath = resolved.notePath; template = resolved.template;
                 const noteBytes = await host.readBytes(notePath), templateBytes = await (host.readBytesBounded ? host.readBytesBounded(template, 32 * 1024 * 1024) : host.readBytes(template));
                 if (!noteBytes || !templateBytes || templateBytes.byteLength > 32 * 1024 * 1024) throw new ToolError('SOURCE_CHANGED', 'Export inputs are missing or template exceeds byte budget.');
                 inputDependencies = [{ path: notePath, sha256: sha256(noteBytes) }, { path: template, sha256: sha256(templateBytes) }];
@@ -578,20 +627,28 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             const estimate = request.tool === 'export_note' ? await readPageEstimate(bytes) : null;
             if (!await dependenciesCurrent(host, inputDependencies)) throw new ToolError('SOURCE_CHANGED', 'Input changed during preparation.');
             if (ctx.signal?.aborted) throw new ToolError('CANCELLED', L({ ko: '저장 준비가 취소됐다.', en: 'Save preparation was cancelled.' }));
+            let lengthNote = '';
             if (estimate && (request.args.derive_from === undefined || askedLimit !== undefined)) {
-                const key = pageKey(notePath, template), checked = pageChecks.get(key), hash = inputDependencies[0].sha256;
-                const limit = askedLimit ?? checked?.limit, pauses = checked?.pauses ?? 0;
+                const key = pageKey(notePath, template), last = pageChecks.get(key), hash = inputDependencies[0].sha256;
+                // What another conversation was told, this one has not read.
+                const chat = ctx.caller.conversationId, checked = last?.chat === undefined || last.chat === chat ? last : undefined;
+                // A caller that drops max_pages after a pause, or raises it, still learns that the length set before is exceeded.
+                lengthNote = overLimitSentence(estimate, Math.min(askedLimit ?? Infinity, checked?.limit ?? Infinity), locale);
+                const limit = askedLimit ?? checked?.limit, pauses = checked?.pauses ?? 0, asked = JSON.stringify([limit, hash]);
+                // A page that is only almost full is asked about once. By the estimate the note fits, and at a second pause a model gave up the file.
+                const fits = pauses > 0 && estimate.fill.length <= (limit ?? 1);
                 // Without a stated length only a note that was being cut is stopped: the caller may be aiming at one.
-                const over = limit !== undefined ? overLimit(estimate, limit) && checked?.paused !== hash
-                    : checked?.hash === hash ? checked.cut : !!checked && shortenedButOver(checked.estimate, estimate, checked.cut || pauses > 0);
+                const over = !fits && (limit !== undefined ? overLimit(estimate, limit) && checked?.paused !== asked
+                    : checked?.hash === hash ? checked.cut : !!checked && shortenedButOver(checked.estimate, estimate, checked.cut || pauses > 0));
                 if (over && pauses < 3) {
                     // This pause counts as a check: the same note is saved by the next call, and so is any note after three pauses.
-                    rememberPages(key, hash, estimate, pauses + 1, false, limit === undefined ? {} : { limit, paused: hash });
+                    rememberPages(key, hash, estimate, pauses + 1, false, limit === undefined ? { chat } : { limit, paused: asked, chat });
                     throw new ToolError('PAGES_OVER', pagesOverText(estimate, locale, limit), true);
                 }
                 // The length is accepted, and a length that was set is dealt with.
-                if (limit !== undefined) rememberPages(key, hash, estimate, 0, false, { paused: hash });
+                if (limit !== undefined) rememberPages(key, hash, estimate, 0, false, { paused: asked, chat });
                 else if (checked?.hash === hash) Object.assign(checked, { pauses: 0, cut: false });
+                else if (fits) rememberPages(key, hash, estimate, 0, false, { chat });
             }
             const owner = ownerOf(ctx.caller);
             for (const record of prepared.values()) {
@@ -601,23 +658,27 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             }
             const folders: FolderEntry[] = host.missingFolders(target.destination)
                 .map((folder) => ({ kind: 'folder', path: folder, op: 'create', role: 'folder', existedBefore: false }));
+            const replaced = target.target.kind === 'existing' ? target.target : undefined;
             const body: Omit<CommitPreparation, 'preparationDigest'> = {
                 preparationId: `hwpx-${randomUUID()}`,
-                mode: 'create',
-                template: target.template,
+                ...(replaced
+                    ? { mode: 'overwrite' as const, source: { ...replaced.document, revision: replaced.revision, baseHash: target.replaces as string } }
+                    : { mode: 'create' as const, template: target.template }),
                 destination: target.destination,
                 format: 'hwpx',
                 saveOptions: { note: notePath, inputDependencies: inputDependencies.map(item => ({ path: item.path, sha256: item.sha256 })) },
                 writeSet: decomposition?.writeSet ?? [
                     ...folders,
                     {
-                        kind: 'file', path: target.destination, op: 'create', role: 'primary',
-                        sha256Before: null, sha256Expected: sha256(bytes), sizeBytes: bytes.byteLength,
+                        kind: 'file', path: target.destination, op: replaced ? 'modify' : 'create', role: 'primary',
+                        sha256Before: target.replaces, sha256Expected: sha256(bytes), sizeBytes: bytes.byteLength,
                     },
                 ],
                 providerInternalWrites,
                 report: {
-                    summary: decomposition ? [L({ ko: '샘플 분해 저장: 텍스트 MD 1개 + 템플릿 HWPX 1개.', en: "Save sample decomposition: one text MD file + one template HWPX file." })] : [L({ ko: `노트 ${notePath}을(를) 템플릿 ${template}로 변환한 새 파일을 만든다.`, en: `Note ${notePath} with template ${template}: create a new converted file.` }), ...(request.tool === 'export_note' && (report?.chartPictures ?? 0) > 0 ? [L({ ko: `차트 ${report?.chartPictures}개를 그림으로 넣는다.`, en: `Chart pictures in the document: ${report?.chartPictures}.` })] : []), ...(estimate ? [pageEstimateSentence(estimate, 0, locale)] : [])],
+                    summary: decomposition ? [L({ ko: '샘플 분해 저장: 텍스트 MD 1개 + 템플릿 HWPX 1개.', en: "Save sample decomposition: one text MD file + one template HWPX file." })] : [replaced
+                        ? L({ ko: `노트 ${notePath}을(를) 템플릿 ${template}로 변환해, 앞서 만든 파일을 바꾼다.`, en: `Note ${notePath} with template ${template}: replace the file made earlier with a new conversion.` })
+                        : L({ ko: `노트 ${notePath}을(를) 템플릿 ${template}로 변환한 새 파일을 만든다.`, en: `Note ${notePath} with template ${template}: create a new converted file.` }), ...(request.tool === 'export_note' && (report?.chartPictures ?? 0) > 0 ? [L({ ko: `차트 ${report?.chartPictures}개를 그림으로 넣는다.`, en: `Chart pictures in the document: ${report?.chartPictures}.` })] : []), ...(request.tool === 'export_note' ? queryResultLines(report?.queryResults, locale) : []), ...(estimate ? [pageEstimateSentence(estimate, 0, locale) + lengthNote] : [])],
                     warnings: [...templateWarnings.map((warning) => '- ' + warning.message), ...warningLines(report).slice(0, 20).map((line) => line.slice(0, 300))],
                     ...(derivation ? { derivation: derivation as JsonObject } : {}),
                     ...(derivationHash ? { derivation_sha256: derivationHash } : {}),
@@ -627,7 +688,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 expiresAt: new Date(Date.now() + COMMIT_TTL_MS).toISOString(),
             };
             const shown: CommitPreparation = { ...body, preparationDigest: sha256(canonicalJson(body)) };
-            prepared.set(shown.preparationId, { shown, bytes, owner, state: 'open', ...(decomposition ? { decompositionFiles: decomposition.files } : {}), ...(outputAnchors ? { outputAnchors } : {}) });
+            prepared.set(shown.preparationId, { shown, bytes, owner, state: 'open', exported: request.tool === 'export_note', ...(decomposition ? { decompositionFiles: decomposition.files } : {}), ...(outputAnchors ? { outputAnchors } : {}) });
             while (prepared.size > MAX_PREPARED) prepared.delete(prepared.keys().next().value as string);
             return JSON.parse(JSON.stringify(shown)) as CommitPreparation;
         },
@@ -669,18 +730,27 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 return JSON.parse(JSON.stringify(record.receipt)) as CommitReceipt;
             }
             const { destination } = record.shown;
-            if (await host.readBytes(destination)) {
+            const file = record.shown.writeSet.find((entry): entry is FileEntry => entry.kind === 'file') as FileEntry;
+            const before = file.sha256Before;
+            if (before === null && await host.readBytes(destination)) {
                 return notWritten(record, ticketId, 'ALREADY_EXISTS', L({ ko: `이미 있는 파일은 덮어쓰지 않는다: ${destination}`, en: `Existing files are never overwritten: ${destination}` }));
             }
 
             const dependencies = record.shown.saveOptions.inputDependencies as Array<{ path: string; sha256: string }>;
             if (!await dependenciesCurrent(host, dependencies).catch(() => false)) { record.state = 'dropped'; return notWritten(record, ticketId, 'SOURCE_CHANGED', 'Input changed after preparation; nothing was written.'); }
+            if (before !== null) {
+                // Read last: a new file is refused by the Vault when one has appeared, a replacement is not.
+                const now = await host.readBytes(destination).catch(() => null);
+                if (!now || sha256(now) !== before) return notWritten(record, ticketId, 'SOURCE_CHANGED', L({ ko: `앞서 만든 뒤 바뀐 파일이라 바꿔 쓰지 않았다: ${destination}`, en: `Not replaced, because the file has changed since it was made: ${destination}` }));
+            }
             if (disposed || ctx.signal?.aborted) return notWritten(record, ticketId, 'CANCELLED', 'Save cancelled before first write.');
             record.state = 'executed';
             const folders = record.shown.writeSet.filter((entry): entry is FolderEntry => entry.kind === 'folder').map((entry) => entry.path);
             let error: CommitReceipt['error'];
             try {
-                await host.writeNew(destination, record.bytes, folders);
+                if (before === null) await host.writeNew(destination, record.bytes, folders);
+                else if (host.replaceFile) await host.replaceFile(destination, record.bytes);
+                else throw new Error('Replacing a file is not available.');
             } catch (cause) {
                 error = { code: 'WRITE_FAILED', message: (cause instanceof Error ? cause.message : String(cause)).slice(0, 1000) };
             }
@@ -695,15 +765,17 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 return null;
             });
             const fileHash = after ? sha256(after) : undefined;
-            const expected = (record.shown.writeSet.find((entry) => entry.kind === 'file') as FileEntry).sha256Expected;
+            const expected = file.sha256Expected;
             const entries: CommitReceipt['entries'] = record.shown.writeSet.map((entry) => entry.kind === 'folder'
                 ? { path: entry.path, kind: 'folder' as const, state: foldersUnverified ? 'unknown' as const : stillMissing.has(entry.path) ? 'not_written' as const : 'written' as const }
                 : {
                     path: entry.path,
                     kind: 'file' as const,
-                    state: fileUnverified ? 'unknown' as const : !fileHash ? 'not_written' as const : fileHash === expected ? 'written' as const : 'unknown' as const,
+                    state: fileUnverified ? 'unknown' as const : fileHash === expected ? 'written' as const : (fileHash ?? null) === before ? 'not_written' as const : 'unknown' as const,
                     ...(fileHash ? { sha256After: fileHash } : {}),
                 });
+            // Bytes that are there although this write failed are somebody else's.
+            if (record.exported && fileHash === expected && !error && ctx.caller.conversationId) ownOutputs.remember(ctx.caller, destination, expected);
             const states = entries.map((entry) => entry.state);
             const state: CommitReceipt['state'] = states.includes('unknown') ? 'unknown'
                 : states.every((item) => item === 'written') ? 'written'
@@ -934,7 +1006,9 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             const blocksSaving = (chart: InspectedChartBlock) => chartBlocksSaving(chart, options);
             const chartBlocked = chartBlocks ? chartBlocks.some(blocksSaving) : staticCount > 10 || (staticCount > 0 && staticAvailable === false);
             const agentExportBlocked = unboundCapture || chartBlocked;
-            const { content } = parseMarkdownStringWithFrontmatter(note.markdown);
+            const answers = new Map<string, QueryAnswer>();
+            const answered = await host.answerQueries?.(stripped, notePath, answers, signal);
+            const { content } = parseMarkdownStringWithFrontmatter(answered?.rows.length ? answered.markdown : note.markdown);
             const shape = shapeOf(new MarkoToPandocAdapter().parse(rewriteObsidianImageEmbeds(content)));
             const remote = shape.images.filter((source) => /^[a-z][a-z0-9+.-]*:/i.test(source));
             const local = shape.images.filter((source) => !remote.includes(source));
@@ -979,7 +1053,9 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 const outputFile = path.join(workDir, 'check.hwpx');
                 const noteIdentity = note.sha256 !== undefined && note.sizeBytes !== undefined
                     ? { sha256: note.sha256, sizeBytes: note.sizeBytes } : undefined;
-                const pictures = trialBlocks.length ? trialPictures(stripped, trialBlocks) : undefined;
+                const pictures = trialBlocks.length || answered?.rows.length ? trialPictures(stripped, trialBlocks) : undefined;
+                if (pictures && answered?.rows.length && host.answerQueries)
+                    pictures.markdown = (await host.answerQueries(pictures.markdown, notePath, answers, signal)).markdown;
                 const conversion = await host.convert(note.markdown, notePath, template, outputFile, signal, noteIdentity, undefined, pictures);
                 if (conversion && 'templateSha256' in conversion) {
                     report = conversion.report;
@@ -1008,9 +1084,10 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             preflightReport.merge(captureReport(rest, options, { failures: [], contractViolation: false }));
             if (unboundCapture) preflightReport.add('render_capture_unbound', L({ ko: '타사 렌더 입력을 결속할 수 없어 에이전트 저장 준비가 차단됩니다', en: "Agent save preparation is blocked because third-party rendering inputs cannot be bound" }));
             if (report) preflightReport.merge(report);
+            if (answered) preflightReport.merge(queryReport(answered));
             report = preflightReport.toJSON();
             const key = pageKey(notePath, template), before = pageChecks.get(key), hash = note.sha256 ?? sha256(note.markdown);
-            const limit = askedLimit ?? before?.limit, limited = limit === undefined ? {} : { limit, paused: before?.paused };
+            const limit = askedLimit ?? before?.limit, limited = limit === undefined ? { chat: before?.chat } : { limit, paused: before?.paused, ...(askedLimit === undefined ? { chat: before?.chat } : {}) };
             if (agentExportBlocked) {
                 // A chart that blocks saving was measured as code; the check before it still counts.
                 if (pageEstimate && pageEstimate.fill.length > 1) rememberPages(key, hash, before?.estimate ?? pageEstimate, before?.pauses, true, limited);
@@ -1064,7 +1141,14 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     : []),
             ];
             const lines = [
-                pageEstimate && limit !== undefined
+                // Naming export_note here would send the caller into a save that cannot succeed.
+                failure
+                    ? L({ ko: '점검만 했습니다. 이대로는 변환되지 않아 파일을 만들 수 없습니다. 아래 까닭을 먼저 고치고 check_export로 다시 확인하세요.',
+                        en: 'This was only a check. The note does not convert as it is, so no file can be created. First correct the reason below, and then check again with check_export.' })
+                    : agentExportBlocked
+                    ? L({ ko: '점검만 했습니다. 이대로는 저장이 차단되어 파일을 만들 수 없습니다. 아래 주의의 까닭을 먼저 해결하고 check_export로 다시 확인하세요.',
+                        en: 'This was only a check. Saving is blocked as it is, so no file can be created. First resolve the reason under the cautions below, and then check again with check_export.' })
+                    : pageEstimate && limit !== undefined
                     ? overLimit(pageEstimate, limit, omitted.length > 0)
                         ? L({ ko: `점검만 했습니다. 파일은 아직 만들지 않았습니다. 예상 분량이 정한 분량(max_pages ${limit}쪽)을 넘거나 넘을 수 있습니다. 노트를 그에 맞게 줄이고, 그다음 export_note를 호출하세요.`,
                             en: `This was only a check. No file has been created yet. The estimated length is over the length that was set (max_pages ${limit}) or may run over it. Cut the note to fit, and then call export_note.` })
@@ -1083,7 +1167,8 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     ? L({ ko: `변환 시험: 실패 — ${failure}`, en: `Trial conversion: failed — ${failure}` })
                     : L({ ko: `변환 시험: 성공 · HWPX ${bytes.toLocaleString('en-US')}바이트 (Vault에는 아무것도 만들지 않았다)`, en: `Trial conversion: succeeded · HWPX ${bytes.toLocaleString('en-US')} bytes (nothing was created in the Vault)` }),
                 L({ ko: `구성: 제목 ${shape.headings.reduce((sum, count) => sum + count, 0)}${headings ? `(${headings})` : ''} · 문단 ${shape.paragraphs} · 표 ${shape.tables} · 목록 ${shape.lists} · 인용 ${shape.quotes} · 코드 블록 ${codeBlocks} · 그림 ${shape.images.length}`, en: `Structure: headings ${shape.headings.reduce((sum, count) => sum + count, 0)}${headings ? `(${headings})` : ''} · Paragraphs ${shape.paragraphs} · Tables ${shape.tables} · Lists ${shape.lists} · Quotes ${shape.quotes} · Code blocks ${codeBlocks} · Images ${shape.images.length}` }),
-                ...(pageEstimate ? [describePageEstimate(pageEstimate, omitted.length, locale, limit)] : []),
+                ...(pageEstimate ? [describePageEstimate(pageEstimate, omitted.length, locale, limit, textSections(pageEstimate.written ?? [], shape.headingTexts, locale))] : []),
+                ...queryResultLines(report.queryResults, locale).map((line) => `- ${line}`),
                 ...(titlePreview === undefined ? [] : [L({ ko: `- 노트의 첫 제목을 서식의 제목 칸에 넣고 본문에는 쓰지 않는다: ${titlePreview}`, en: `- The note's first heading fills the template's title box and is not repeated in the body: ${titlePreview}` })]),
                 ...(typedHeadingNumbersOmitted > 0 ? [L({
                     ko: `- 서식이 제목에 번호를 매기므로, 노트의 제목 ${typedHeadingNumbersOmitted}개 앞에 적은 번호는 빼고 넣는다.`,
@@ -1170,6 +1255,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             disposed = true;
             prepared.clear();
             pageChecks.clear();
+            ownOutputs.clear();
         },
     };
 }

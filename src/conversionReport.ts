@@ -30,6 +30,8 @@ export type ConversionWarningCode =
     | 'counter_token_split'
     | 'emphasis_literal'
     | 'literal_syntax'
+    | 'live_block'
+    | 'query_failed'
     | 'footnote_undefined'
     | 'table_parse_mismatch'
     | 'template_marker_ignored'
@@ -51,7 +53,11 @@ export interface ConversionReport {
     titleFromHeading?: string;
     typedHeadingNumbersOmitted?: number;
     chartPictures?: number;
+    /** Dataview queries replaced by their present result, and the rows of those results. */
+    queryResults?: QueryResults;
 }
+
+export interface QueryResults { blocks: number; rows: number }
 
 const MAX_EXAMPLES = 5;
 
@@ -60,6 +66,7 @@ export class ConversionReportCollector {
     titleFromHeading?: string;
     typedHeadingNumbersOmitted = 0;
     chartPictures = 0;
+    readonly queryResults: QueryResults = { blocks: 0, rows: 0 };
 
     add(code: ConversionWarningCode, message: string, example?: string, count = 1): void {
         if (count <= 0) return;
@@ -78,6 +85,8 @@ export class ConversionReportCollector {
         this.titleFromHeading = report.titleFromHeading ?? this.titleFromHeading;
         this.typedHeadingNumbersOmitted += report.typedHeadingNumbersOmitted ?? 0;
         this.chartPictures += report.chartPictures ?? 0;
+        this.queryResults.blocks += report.queryResults?.blocks ?? 0;
+        this.queryResults.rows += report.queryResults?.rows ?? 0;
         for (const warning of report.warnings) {
             const [first, ...others] = warning.examples;
             this.add(warning.code, warning.message, first, warning.count);
@@ -96,6 +105,7 @@ export class ConversionReportCollector {
             ...(this.titleFromHeading === undefined ? {} : { titleFromHeading: this.titleFromHeading }),
             ...(this.typedHeadingNumbersOmitted > 0 ? { typedHeadingNumbersOmitted: this.typedHeadingNumbersOmitted } : {}),
             ...(this.chartPictures > 0 ? { chartPictures: this.chartPictures } : {}),
+            ...(this.queryResults.blocks > 0 ? { queryResults: { ...this.queryResults } } : {}),
         };
     }
 }

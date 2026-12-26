@@ -5,6 +5,7 @@
  */
 
 import matter from 'gray-matter';
+import { getLocale, localizer } from './locale';
 import type {
     MetaValue,
     MetaInlines,
@@ -21,7 +22,18 @@ export interface FrontmatterResult {
  * Returns (metadata, markdownContent).
  */
 export function parseMarkdownStringWithFrontmatter(markdownText: string): FrontmatterResult {
-    const parsed = matter(markdownText);
+    let parsed: matter.GrayMatterFile<string>;
+    try {
+        // Without options gray-matter keeps every text it has seen, and after a YAML error
+        // the second call returns the whole note, properties included, as its body.
+        parsed = matter(markdownText, {});
+    } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(localizer(getLocale())({
+            ko: `노트 맨 앞 속성(frontmatter, YAML)을 읽을 수 없습니다. 그 줄을 고치세요: ${reason}`,
+            en: `The properties at the top of the note (frontmatter, YAML) cannot be read. Correct that line: ${reason}`,
+        }));
+    }
     return {
         metadata: keepNumbersAsWritten(parsed.data, parsed.matter ?? ''),
         content: parsed.content,

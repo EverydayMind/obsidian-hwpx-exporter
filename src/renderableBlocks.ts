@@ -150,8 +150,16 @@ function scanFencedBlocks(markdown: string, after: number): FenceBlock[] {
         prefix: string;
         context: BlockContext;
     } | null = null;
+    const close = (contentEnd: number, end: number): void => {
+        if (!open) return;
+        const { start, endOfOpeningLine, language, prefix, context } = open;
+        result.push({ start, end, source: removeLinePrefix(markdown.slice(endOfOpeningLine, contentEnd), prefix), language, context });
+        open = null;
+    };
 
     for (const line of lines) {
+        // A block in a callout or quote ends with it, also without a closing fence.
+        if (open && quoteDepth(line.text) < quoteDepth(open.prefix)) close(line.start, line.start);
         const match = /^(.*?)([`~]{3,})([^\r\n]*)$/.exec(line.text);
         const fence = match && (match[2][0] === '`' || match[2][0] === '~') ? match : null;
         if (!open) {
@@ -172,23 +180,14 @@ function scanFencedBlocks(markdown: string, after: number): FenceBlock[] {
             continue;
         }
 
-        if (fence && fence[2][0] === open.marker && fence[2].length >= open.length) {
-            const end = line.end;
-            const contentStart = open.endOfOpeningLine;
-            const contentEnd = line.start;
-            const rawContent = markdownSliceForLines(markdown, contentStart, contentEnd);
-            const source = removeLinePrefix(rawContent, open.prefix);
-            result.push({
-                start: open.start,
-                end,
-                source,
-                language: open.language,
-                context: open.context,
-            });
-            open = null;
-        }
+        if (fence && fence[2][0] === open.marker && fence[2].length >= open.length) close(line.start, line.end);
     }
+    close(markdown.length, markdown.length);
     return result;
+}
+
+function quoteDepth(line: string): number {
+    return (/^(?: {0,3}>)*/.exec(line)?.[0].match(/>/g) ?? []).length;
 }
 
 function scanObsidianSvgEmbeds(markdown: string, excluded: Range[]): RenderableBlock[] {
@@ -387,13 +386,12 @@ function lineBoundsAt(markdown: string, offset: number): { start: number; end: n
     return { start, end: newline >= 0 ? newline + 1 : markdown.length };
 }
 
-function markdownSliceForLines(markdown: string, start: number, end: number): string {
-    return markdown.slice(start, end);
-}
-
 function removeLinePrefix(value: string, prefix: string): string {
     if (!prefix) return value;
-    return value.split(/(?<=\n)/).map((line) => line.startsWith(prefix) ? line.slice(prefix.length) : line).join('');
+    const quotes = quoteDepth(prefix);
+    const quote = new RegExp(`^(?: {0,3}> ?){0,${quotes}}`);
+    return value.split(/(?<=\n)/).map((line) => quotes ? line.replace(quote, '')
+        : line.startsWith(prefix) ? line.slice(prefix.length) : line).join('');
 }
 
 function classifyFenceContext(prefix: string): BlockContext {
@@ -406,7 +404,7 @@ function isStandalonePrefix(prefix: string): boolean {
 }
 
 function isIndentedFencePrefix(prefix: string): boolean {
-    return /^ {0,3}(?:> ?|(?:[-+*]|\d+[.)]) ?)?$/.test(prefix);
+    return /^ {0,3}(?:> {0,3}(?:> {0,3})*|(?:[-+*]|\d+[.)]) ?)?$/.test(prefix);
 }
 
 function overlapsAny(start: number, end: number, ranges: Range[]): boolean {

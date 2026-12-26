@@ -51,6 +51,8 @@ import { findAvailableOutputPath } from './outputPath';
 import { captureRenderableBlocks } from './svgCapture';
 import { hasUnboundThirdPartyCapture } from './agentCaptureGuard';
 import { captureStaticCharts, STATIC_CHART_API } from './staticChartCapture';
+import { answerAllowedQueryBlocks, dataviewApi, queryReport, type QueryAnswer } from './queryBlocks';
+import { hasAiPrivateNote } from './aiPrivateNotes';
 import { assertChartBlocksExportable, blockImageApi, chartCaptureSuggestions, drawChartBlocks, inspectChartBlocks } from './chartBlocks';
 import { blankRenderableBlocks } from '../src/renderableBlocks';
 import {
@@ -455,6 +457,7 @@ export default class HWPXExporterPlugin extends Plugin {
                     templateAbsolutePath, outputAbsolutePath, vaultRoot, config: this.buildConversionConfig(), signal, noteIdentity, captureBlockIndex, trialPictures,
                     resolveImage: (source) => this.resolveVaultImageAbsolutePath(source, file) });
             },
+            answerQueries: (markdown, notePath, answers, signal) => this.answerQueries(markdown, notePath, true, answers, signal),
             inspectTemplate: (templatePath) => inspectTemplate(this.resolveTemplateAbsolutePath(templatePath)),
             templateFields: (templatePath) => fromTemplate(this.templateFieldsCache, templatePath),
             onePageText: (templatePath) => fromTemplate(this.onePageTextCache, templatePath),
@@ -486,6 +489,11 @@ export default class HWPXExporterPlugin extends Plugin {
                     normalizePath(vaultPath),
                     bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
                 );
+            },
+            replaceFile: async (vaultPath, bytes) => {
+                const file = this.app.vault.getAbstractFileByPath(normalizePath(vaultPath));
+                if (!(file instanceof TFile)) throw new Error(`File not found: ${vaultPath}`);
+                await this.app.vault.modifyBinary(file, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
             },
             readBytes: async (vaultPath) => {
                 const target = normalizePath(vaultPath);
@@ -679,6 +687,14 @@ export default class HWPXExporterPlugin extends Plugin {
         return { outputPath: outputVaultPath, report, disabledLanguages, captureFailures };
     }
 
+    /** Dataview results in place of their queries. */
+    private answerQueries(markdown: string, notePath: string, forAgent: boolean, answers?: Map<string, QueryAnswer>, signal?: AbortSignal) {
+        const plugins = (this.app as unknown as { plugins?: { getPlugin?(id: string): unknown; plugins?: Record<string, unknown> } }).plugins;
+        const refused = () => forAgent
+            && hasAiPrivateNote(this.app.vault.getMarkdownFiles().map((file) => file.path), Object.values(plugins?.plugins ?? {}));
+        return answerAllowedQueryBlocks(markdown, notePath, dataviewApi(plugins?.getPlugin?.('dataview')), refused, answers, signal);
+    }
+
     private chartHandsPlugin() {
         const plugins = (this.app as unknown as { plugins?: { getPlugin?(id: string): unknown } }).plugins;
         return plugins?.getPlugin?.('chart-hands') as { [STATIC_CHART_API]?: Parameters<typeof captureStaticCharts>[1] } | null | undefined;
@@ -747,7 +763,8 @@ export default class HWPXExporterPlugin extends Plugin {
             fragment.createEl('div', { text: L({ ko: `${label} 캡처 실패; 원문을 유지했습니다.`, en: `${label} capture failed; the source was kept.` }) });
             new Notice(fragment, 8000);
         }
-        const markdown = rewriteObsidianImageEmbeds(capture.markdown);
+        const answered = await this.answerQueries(capture.markdown, file.path, !!frozen, undefined, frozen?.signal);
+        const markdown = rewriteObsidianImageEmbeds(answered.markdown);
         const inputAbsolutePath = path.join(adapter.getBasePath(), file.path);
         const usedChartSources = new Set<string>();
         const report = await convertString(markdown, outputAbsolutePath, {
@@ -779,6 +796,7 @@ export default class HWPXExporterPlugin extends Plugin {
         combined.merge(captureReport(remaining, captureOptions, capture));
         combined.merge(report);
         combined.chartPictures += usedChartSources.size;
+        combined.merge(queryReport(answered));
         const combinedReport = combined.toJSON();
         if (combinedReport.warnings.length > 0) {
             console.debug(`[HWPX Exporter] Conversion report for ${file.path}`, combinedReport);

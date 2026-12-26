@@ -21,7 +21,9 @@ export class StyleRegistry {
     private maxCharPrId = 0;
     private maxParaPrId = 0;
     private maxNumberingId = 0;
-    public tableBorderFillId = '1';
+    private firstBorderFillId = '1';
+    private maxBorderFillId = 0;
+    private gridBorderFillId: string | null = null;
     private charPrCache: Map<string, number> = new Map();
     private observedStyleCache = new Map<string, { bold: boolean; italic: boolean; height: number | null; color: string | null; fonts: Record<string, string>; ratio: Record<string, number>; spacing: Record<string, number> } | null>();
     private observedFontCache: Map<string, string | null> | null = null;
@@ -32,6 +34,7 @@ export class StyleRegistry {
     private extraCharPrXml = '';
     private extraParaPrXml = '';
     private extraNumberingXml = '';
+    private extraBorderFillXml = '';
     private alignedParaPrCache: Map<string, string> = new Map();
     private paraPrMarginsCache = new Map<string, ParaPrMargins>();
     private spaceBeforeCache = new Map<string, SpaceBeforeShapes | null>();
@@ -55,7 +58,32 @@ export class StyleRegistry {
     }
 
     get hasChanges(): boolean {
-        return !!(this.extraCharPrXml || this.extraParaPrXml || this.extraNumberingXml);
+        return !!(this.extraCharPrXml || this.extraParaPrXml || this.extraNumberingXml || this.extraBorderFillXml);
+    }
+
+    /**
+     * Lines of a table for which the template has no cells. The first definition of a file made by
+     * Hangul draws nothing, so the plain grid of the file is looked up, or added when it has none.
+     */
+    get tableBorderFillId(): string {
+        return this.gridBorderFillId ??= this.findGridBorderFill() ?? this.addGridBorderFill();
+    }
+
+    private findGridBorderFill(): string | null {
+        const grids = [...this.headerXmlRaw.matchAll(/<hh:borderFill\b[^>]*\bid="(\d+)"[^>]*?(?<!\/)>([\s\S]*?)<\/hh:borderFill>/g)]
+            .filter(([, , xml]) => isPlainGrid(xml));
+        const thin = grids.find(([, , xml]) => (xml.match(/<hh:(?:left|right|top|bottom)Border\b[^>]*\bwidth="0\.12 mm"/g) ?? []).length === 4);
+        return (thin ?? grids[0])?.[1] ?? null;
+    }
+
+    private addGridBorderFill(): string {
+        if (!this.headerXmlRaw.includes('</hh:borderFills>')) return this.firstBorderFillId;
+        const id = String(++this.maxBorderFillId);
+        const side = (name: string) => `<hh:${name}Border type="SOLID" width="0.12 mm" color="#000000"/>`;
+        this.extraBorderFillXml += `<hh:borderFill id="${id}" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">` +
+            '<hh:slash type="NONE" Crooked="0" isCounter="0"/><hh:backSlash type="NONE" Crooked="0" isCounter="0"/>' +
+            `${['left', 'right', 'top', 'bottom'].map(side).join('')}<hh:diagonal type="SOLID" width="0.1 mm" color="#000000"/></hh:borderFill>`;
+        return id;
     }
 
     private parseStylesAndInitXml(headerXml: string): void {
@@ -84,7 +112,6 @@ export class StyleRegistry {
                 if (id > this.maxParaPrId) this.maxParaPrId = id;
             }
 
-            // Use an existing borderFill as the fallback table border style.
             // New tables must not reference a borderFill id that is not present in header.xml.
             const borderFills = findAll(this.headerXmlObj, 'hh:borderFill');
             let maxBf = 0;
@@ -95,7 +122,8 @@ export class StyleRegistry {
                 if (firstBf === null && idText) firstBf = idText;
                 if (id > maxBf) maxBf = id;
             }
-            this.tableBorderFillId = firstBf ?? (maxBf > 0 ? String(maxBf) : '1');
+            this.firstBorderFillId = firstBf ?? (maxBf > 0 ? String(maxBf) : '1');
+            this.maxBorderFillId = maxBf;
 
             // Find normal style (id=0)
             const styles = findAll(this.headerXmlObj, 'hh:style');
@@ -734,6 +762,10 @@ export class StyleRegistry {
             xml = this.injectIntoHeaderCollection(xml, 'hh:numberings', this.extraNumberingXml, 'numbering') ?? xml;
         }
 
+        if (this.extraBorderFillXml) {
+            xml = this.injectIntoHeaderCollection(xml, 'hh:borderFills', this.extraBorderFillXml, 'borderFill') ?? xml;
+        }
+
         return xml;
     }
 
@@ -760,6 +792,16 @@ export class StyleRegistry {
 }
 
 const INLINE_FORMAT_ORDER = ['bold', 'italic', 'underline', 'strikeout', 'highlight', 'link', 'code', 'math'];
+
+/** Solid lines on all four sides and nothing else: no fill, no diagonal strokes. */
+function isPlainGrid(fillXml: string): boolean {
+    const sides = [...fillXml.matchAll(/<hh:(?:left|right|top|bottom)Border\b[^>]*\btype="([^"]*)"/g)];
+    const strokes = [...fillXml.matchAll(/<hh:(?:slash|backSlash)\b[^>]*\btype="([^"]*)"/g)];
+    const face = fillXml.match(/<hc:winBrush\b[^>]*\bfaceColor="([^"]*)"/)?.[1];
+    return sides.length === 4 && sides.every(([, type]) => type === 'SOLID')
+        && strokes.every(([, type]) => type === 'NONE')
+        && (!face || face.toLowerCase() === 'none') && !/<hc:(?:gradation|imgBrush)\b/.test(fillXml);
+}
 
 /** A borderFill that draws something: a side line, a fill colour, a gradation or a picture. */
 function borderFillVisible(fillXml: string): boolean {

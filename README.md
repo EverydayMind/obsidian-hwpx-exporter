@@ -13,6 +13,7 @@ HWPX Exporter exports Markdown notes to Hangul (Hancom Office) HWPX documents. T
 - **App language**: the interface, the agent tool wording and the names of the installed templates and guide follow the app language (Korean when Obsidian is set to Korean, English otherwise). Files installed earlier keep their names.
 - **Template inspector**: lists the markers a template defines, flags likely typos and shows what falls back to default formatting.
 - **Charts**: with Chart Hands 0.15.0 or later, `plotly` and `chart-hands-static` charts are drawn into the document as pictures.
+- **Dataview results**: a `dataview` block goes into the document as what it shows at that moment, a table, a list or tasks. The document does not update itself later. `dataviewjs`, `tasks` and `base` blocks stay as text, and the export says so.
 - **Rendered blocks**: Mermaid diagrams and SVG files can be captured as images. Other code-block renderers are opt-in.
 - **API for AI agent plugins**: an agentinterop v1 provider (see below).
 
@@ -53,8 +54,8 @@ Copy `Sample template.hwpx` (`견본 템플릿.hwpx` in Korean), open it in Hang
 HWPX Exporter exposes an agentinterop v1 capability provider on its plugin instance. A compatible agent host can read the tool definitions and call them after you approve them in the host:
 
 - `get_export_options`: available templates with the frontmatter fields they print and how much text one page holds, output location, naming and capture settings.
-- `check_export`: a trial conversion of one note in the OS temp folder. It reports the output path, the note's structure, the estimated number of pages, images that cannot be embedded, and charts and code blocks that would be drawn or captured. Given the length you asked for (`max_pages`), it says how much to cut. Nothing is written to the vault.
-- `export_note`: exports a note to a new `.hwpx` file. This is a *commit* tool: the host shows the exact file to be created and asks you before anything is written. It never replaces an existing file and never writes into hidden folders. With `max_pages`, a note that runs longer is held back first, with the amount to cut.
+- `check_export`: a trial conversion of one note in the OS temp folder. It reports the output path, the note's structure, the estimated number of pages, images that cannot be embedded, the number of Dataview queries and their rows, and charts and code blocks that would be drawn or captured. Given the length you asked for (`max_pages`), it says how much to cut. Nothing is written to the vault.
+- `export_note`: exports a note to a new `.hwpx` file. This is a *commit* tool: the host shows the exact file to be created and asks you before anything is written. It never writes into hidden folders and never replaces an existing file, with one exception: when a document is made again from a corrected draft in the same conversation, the host can ask you to replace the file made earlier, as long as nobody changed it. With `max_pages`, a note that runs longer is held back first, with the amount to cut.
 
 ### About the agentinterop v1 provider
 
@@ -79,7 +80,7 @@ The plugin works the same without an agent host.
 
 ## Disclosures
 
-- **Desktop only, Node.js file system access.** The converter reads and writes files by path with Node's `fs` module, which is why the plugin is desktop only. It reads the note, the selected template and the images the note embeds, all inside the vault (an image link that does not resolve to a vault file is read only from inside the note's folder). It writes only the exported `.hwpx` file at the vault path shown in the settings, and a temporary folder in the OS temp directory while an agent checks or prepares an export; that folder is removed right after.
+- **Desktop only, Node.js file system access.** The converter reads and writes files by path with Node's `fs` module, which is why the plugin is desktop only. It reads the note, the selected template, the images the note embeds and, for `dataview` blocks, the results that the Dataview plugin returns, all inside the vault (an image link that does not resolve to a vault file is read only from inside the note's folder). It writes only the exported `.hwpx` file at the vault path shown in the settings, and a temporary folder in the OS temp directory while an agent checks or prepares an export; that folder is removed right after.
 - **Files it writes through the vault API**: on first run, the bundled templates and the guide in `HWPX templates`; an agent's approved `export_note` result.
 - **Opening files**: after an export from a command, the file is opened with the system's default app for `.hwpx` (usually Hangul).
 - **No network access, no telemetry, no account.**

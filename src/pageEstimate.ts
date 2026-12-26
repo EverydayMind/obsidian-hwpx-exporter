@@ -31,11 +31,13 @@ interface ParagraphLayout {
     lines: number;
     /** Has text of its own; a paragraph without any is an empty line. */
     written: boolean;
+    text: string;
 }
 
 /** What takes up the height of a section, as parts of one page. Spacing counts with the block it belongs to. */
 export interface HeightUse {
-    pictures: { count: number; height: number };
+    /** `each` holds the heights of the single pictures. */
+    pictures: { count: number; height: number; each?: number[] };
     tables: { count: number; height: number };
     text: { count: number; height: number };
     /** Empty lines, mostly the template's own. */
@@ -133,6 +135,7 @@ class Layout {
         let wordWidth = 0;
         const pictures: number[] = [], tables: number[] = [];
         let written = false;
+        let text = '';
         let splittableRows: number[] | undefined;
         const newLine = () => {
             heights.push(lineHeight(currentHeight || size));
@@ -141,8 +144,9 @@ class Layout {
         for (const { font, nodes } of runs) for (const node of nodes) {
             if (node.localName === 't') {
                 for (let piece = node.firstChild; piece; piece = piece.nextSibling) {
-                    if (piece.nodeName.split(':').pop() === 'lineBreak') newLine();
+                    if (piece.nodeName.split(':').pop() === 'lineBreak') { newLine(); text += ' '; }
                     if (piece.nodeType !== 3 && piece.nodeType !== 4) continue;
+                    text += piece.nodeValue ?? '';
                     for (const char of piece.nodeValue ?? '') {
                         const point = char.codePointAt(0) ?? 0;
                         const advance = charWidth(char, point, font);
@@ -178,7 +182,7 @@ class Layout {
         if (tables.length === 1 && heights.length === 1 && splittableRows) {
             heights = [...splittableRows, Math.max(0, heights[0] - sum(splittableRows))];
         }
-        return { shape, heights, breakBefore: shape.breakBefore || paragraph.getAttribute('pageBreak') === '1', pictures, tables, lines, written };
+        return { shape, heights, breakBefore: shape.breakBefore || paragraph.getAttribute('pageBreak') === '1', pictures, tables, lines, written, text: text.trim().replace(/\s+/g, ' ').slice(0, 200) };
     }
 
     private rows(table: Element): number[] {
@@ -211,7 +215,7 @@ class Layout {
 }
 
 /** Estimate occupied height on each page of a portrait, single-column section. */
-export function estimatePages(headerXml: string, sectionXml: string): { fill: number[]; use: HeightUse } | null {
+export function estimatePages(headerXml: string, sectionXml: string): { fill: number[]; use: HeightUse; written: { text: string; lines: number }[] } | null {
     try {
         const parser = new DOMParser({ onError: () => { throw new Error(); } });
         const header = required(parser.parseFromString(headerXml, 'application/xml').documentElement);
@@ -263,7 +267,7 @@ export function estimatePages(headerXml: string, sectionXml: string): { fill: nu
         }
         nextPage();
         const none = () => ({ count: 0, height: 0 });
-        const use: HeightUse = { pictures: none(), tables: none(), text: none(), blank: none(),
+        const use: HeightUse = { pictures: { ...none(), each: paragraphs.flatMap(paragraph => paragraph.pictures).map(picture => picture / height) }, tables: none(), text: none(), blank: none(),
             fixedBreaks: paragraphs.slice(1).some(paragraph => paragraph.breakBefore) };
         for (const [i, { shape, heights, pictures, tables, lines, written }] of paragraphs.entries()) {
             const add = (kind: 'pictures' | 'tables' | 'text' | 'blank', count: number, size: number) => {
@@ -276,7 +280,7 @@ export function estimatePages(headerXml: string, sectionXml: string): { fill: nu
             add('tables', tables.length, sum(tables) + (lines || !tables.length ? 0 : spacing));
             add(written ? 'text' : 'blank', lines, sum(heights) - sum(pictures) - sum(tables) + (lines ? spacing : 0));
         }
-        return { fill, use };
+        return { fill, use, written: paragraphs.filter(p => p.written).map(({ text, lines }) => ({ text, lines })) };
     } catch {
         return null;
     }
