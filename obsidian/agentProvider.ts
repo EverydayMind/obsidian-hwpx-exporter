@@ -23,7 +23,7 @@ import { hasUnboundThirdPartyCapture } from './agentCaptureGuard';
 import { chartBlockLocation, chartBlocksSaving, MAX_CHART_BLOCKS, trialPictures, type InspectedChartBlock, type TrialPictures } from './chartBlocks';
 import { sourceChartTitle } from './chartTitles';
 import { queryReport, queryResultLines, type AnsweredQueries, type QueryAnswer } from './queryBlocks';
-import { MOST_PAGES, textSections, describePageEstimate, mayRunOver, overLimit, overLimitSentence, pageEstimateSentence, pagesOverText, readPageEstimate, shortenedButOver, type PageEstimate } from './estimatedPages';
+import { MOST_CUTS, MOST_PAGES, textSections, describePageEstimate, mayRunOver, overLimit, overLimitSentence, pageEstimateSentence, pagesOverText, readPageEstimate, shortenedButOver, type PageEstimate } from './estimatedPages';
 import { captureReport } from './captureReport';
 import { preflightIdentity } from './preflightIdentity';
 import { inspectionFailureReason } from './preflightTemplate';
@@ -468,15 +468,25 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
     // The last check of each note that did not surely fit one page. cut: the note was shortened between two checks, or a broken chart took the attention, so its length is asked about once.
     // limit: the length the user set, as the caller said it in the last check or save. paused: that length and the note that was asked about, or saved, under it.
     // chat: the conversation that was asked; a check does not tell its own.
-    interface PageCheck { hash: string; estimate: PageEstimate; pauses: number; cut: boolean; limit?: number; paused?: string; chat?: string }
+    // cuts: for how many versions of the note a check or a save has asked to cut it to that limit, and when it last did.
+    interface PageCheck { hash: string; estimate: PageEstimate; pauses: number; cut: boolean; limit?: number; paused?: string; chat?: string; cuts?: { count: number; at: number } }
     const pageChecks = new Map<string, PageCheck>();
     const pageKey = (note: string, template: string) => JSON.stringify([note, template]);
-    const rememberPages = (key: string, hash: string, estimate: PageEstimate | null, pauses = 0, cut = false, more: Pick<PageCheck, 'limit' | 'paused' | 'chat'> = {}) => {
+    const rememberPages = (key: string, hash: string, estimate: PageEstimate | null, pauses = 0, cut = false, more: Pick<PageCheck, 'limit' | 'paused' | 'chat' | 'cuts'> = {}) => {
         pageChecks.delete(key);
         if (!estimate || estimate.fill.length === 1 && !mayRunOver(estimate)) return;
         const oldest = pageChecks.size < 20 ? undefined : pageChecks.keys().next().value;
         if (oldest !== undefined) pageChecks.delete(oldest);
         pageChecks.set(key, { hash, estimate, pauses, cut, ...more });
+    };
+
+    /** An old count belongs to another request: a check does not tell its conversation. A caller that was told to stop cutting may name the length only now. */
+    const cutsAsked = (last: PageCheck | undefined, limit: number | undefined): number =>
+        last?.cuts && (last.limit === limit || last.limit === undefined && last.cuts.count > MOST_CUTS) && Date.now() - last.cuts.at < COMMIT_TTL_MS ? last.cuts.count : 0;
+    /** The same note asked about again was not cut in between. */
+    const oneMoreCut = (last: PageCheck | undefined, limit: number | undefined, hash: string) => {
+        const count = cutsAsked(last, limit);
+        return { count: count && last?.hash === hash ? count : count + 1, at: Date.now() };
     };
 
     const ownOutputs = new OwnOutputs();
@@ -640,15 +650,16 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 // Without a stated length only a note that was being cut is stopped: the caller may be aiming at one.
                 const over = !fits && (limit !== undefined ? overLimit(estimate, limit) && checked?.paused !== asked
                     : checked?.hash === hash ? checked.cut : !!checked && shortenedButOver(checked.estimate, estimate, checked.cut || pauses > 0));
-                if (over && pauses < 3) {
-                    // This pause counts as a check: the same note is saved by the next call, and so is any note after three pauses.
-                    rememberPages(key, hash, estimate, pauses + 1, false, limit === undefined ? { chat } : { limit, paused: asked, chat });
+                if (over && (limit === undefined ? oneMoreCut(checked, limit, hash).count <= MOST_CUTS : cutsAsked(checked, limit) < MOST_CUTS)) {
+                    // This pause counts as a check: the same note is saved by the next call, and so is any note that was to be cut often enough.
+                    rememberPages(key, hash, estimate, pauses + 1, false, { ...(limit === undefined ? {} : { limit, paused: asked }), chat, cuts: oneMoreCut(checked, limit, hash) });
                     throw new ToolError('PAGES_OVER', pagesOverText(estimate, locale, limit), true);
                 }
                 // The length is accepted, and a length that was set is dealt with.
                 if (limit !== undefined) rememberPages(key, hash, estimate, 0, false, { paused: asked, chat });
-                else if (checked?.hash === hash) Object.assign(checked, { pauses: 0, cut: false });
+                else if (checked?.hash === hash) Object.assign(checked, { pauses: 0, cut: false, cuts: undefined });
                 else if (fits) rememberPages(key, hash, estimate, 0, false, { chat });
+                else if (checked) checked.cuts = undefined;
             }
             const owner = ownerOf(ctx.caller);
             for (const record of prepared.values()) {
@@ -1087,7 +1098,10 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
             if (answered) preflightReport.merge(queryReport(answered));
             report = preflightReport.toJSON();
             const key = pageKey(notePath, template), before = pageChecks.get(key), hash = note.sha256 ?? sha256(note.markdown);
-            const limit = askedLimit ?? before?.limit, limited = limit === undefined ? { chat: before?.chat } : { limit, paused: before?.paused, ...(askedLimit === undefined ? { chat: before?.chat } : {}) };
+            const limit = askedLimit ?? before?.limit, tooLong = !!pageEstimate && overLimit(pageEstimate, limit ?? 1, omitted.length > 0);
+            // A note that cannot be saved for another reason was not told to be cut.
+            const cuts = !tooLong ? undefined : !agentExportBlocked ? oneMoreCut(before, limit, hash) : cutsAsked(before, limit) ? before?.cuts : undefined, enough = !!cuts && cuts.count > MOST_CUTS;
+            const limited = limit === undefined ? { cuts, chat: before?.chat } : { limit, cuts, paused: before?.paused, ...(askedLimit === undefined ? { chat: before?.chat } : {}) };
             if (agentExportBlocked) {
                 // A chart that blocks saving was measured as code; the check before it still counts.
                 if (pageEstimate && pageEstimate.fill.length > 1) rememberPages(key, hash, before?.estimate ?? pageEstimate, before?.pauses, true, limited);
@@ -1149,11 +1163,17 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     ? L({ ko: '점검만 했습니다. 이대로는 저장이 차단되어 파일을 만들 수 없습니다. 아래 주의의 까닭을 먼저 해결하고 check_export로 다시 확인하세요.',
                         en: 'This was only a check. Saving is blocked as it is, so no file can be created. First resolve the reason under the cautions below, and then check again with check_export.' })
                     : pageEstimate && limit !== undefined
-                    ? overLimit(pageEstimate, limit, omitted.length > 0)
+                    ? enough
+                        ? L({ ko: `점검만 했습니다. 파일은 아직 만들지 않았습니다. 여러 번 줄였지만 예상 분량이 아직 정한 분량(max_pages ${limit}쪽)을 넘거나 넘을 수 있습니다. 더 줄이지 말고 지금 이 노트로 export_note를 호출해 파일을 만드세요. 그대로 저장됩니다. 답에는 예상 쪽수를 알리세요. 남은 쪽수는 사용자가 한글에서 줄입니다.`,
+                            en: `This was only a check. No file has been created yet. After several cuts the estimated length is still over the length that was set (max_pages ${limit}) or may run over it. Do not cut further: call export_note with this note now to create the file. It will be saved as it is. Tell the user the estimated length. The user shortens the rest in Hangul.` })
+                        : tooLong
                         ? L({ ko: `점검만 했습니다. 파일은 아직 만들지 않았습니다. 예상 분량이 정한 분량(max_pages ${limit}쪽)을 넘거나 넘을 수 있습니다. 노트를 그에 맞게 줄이고, 그다음 export_note를 호출하세요.`,
                             en: `This was only a check. No file has been created yet. The estimated length is over the length that was set (max_pages ${limit}) or may run over it. Cut the note to fit, and then call export_note.` })
                         : L({ ko: `점검만 했습니다. 파일은 아직 만들지 않았습니다. 예상 분량이 정한 분량(max_pages ${limit}쪽)에 듭니다. 만들려면 export_note를 호출하세요.`,
                             en: `This was only a check. No file has been created yet. The estimated length is within the length that was set (max_pages ${limit}). Call export_note to create the file.` })
+                    : enough
+                    ? L({ ko: '점검만 했습니다. 파일은 아직 만들지 않았습니다. 사용자가 분량(예: 한 장, 1쪽)을 정했더라도 더 줄이지 말고 지금 이 노트로 export_note를 호출해 파일을 만드세요. 그대로 저장됩니다. 답에는 예상 쪽수를 알리세요. 남은 쪽수는 사용자가 한글에서 줄입니다.',
+                        en: 'This was only a check. No file has been created yet. Even if the user set a length (for example one page), do not cut further: call export_note with this note now to create the file. It will be saved as it is. Tell the user the estimated length. The user shortens the rest in Hangul.' })
                     : pageEstimate && pageEstimate.fill.length > 1
                     // "To create it, call export_note" would read as the next step even when the user asked for one page.
                     ? L({ ko: '점검만 했습니다. 파일은 아직 만들지 않았습니다. 사용자가 분량(예: 한 장, 1쪽)을 정했으면 아래 예상 분량이 그에 맞을 때까지 노트를 고치고, 그다음 export_note를 max_pages와 함께 호출하세요.',
@@ -1167,7 +1187,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     ? L({ ko: `변환 시험: 실패 — ${failure}`, en: `Trial conversion: failed — ${failure}` })
                     : L({ ko: `변환 시험: 성공 · HWPX ${bytes.toLocaleString('en-US')}바이트 (Vault에는 아무것도 만들지 않았다)`, en: `Trial conversion: succeeded · HWPX ${bytes.toLocaleString('en-US')} bytes (nothing was created in the Vault)` }),
                 L({ ko: `구성: 제목 ${shape.headings.reduce((sum, count) => sum + count, 0)}${headings ? `(${headings})` : ''} · 문단 ${shape.paragraphs} · 표 ${shape.tables} · 목록 ${shape.lists} · 인용 ${shape.quotes} · 코드 블록 ${codeBlocks} · 그림 ${shape.images.length}`, en: `Structure: headings ${shape.headings.reduce((sum, count) => sum + count, 0)}${headings ? `(${headings})` : ''} · Paragraphs ${shape.paragraphs} · Tables ${shape.tables} · Lists ${shape.lists} · Quotes ${shape.quotes} · Code blocks ${codeBlocks} · Images ${shape.images.length}` }),
-                ...(pageEstimate ? [describePageEstimate(pageEstimate, omitted.length, locale, limit, textSections(pageEstimate.written ?? [], shape.headingTexts, locale))] : []),
+                ...(pageEstimate ? [describePageEstimate(pageEstimate, omitted.length, locale, enough ? Infinity : limit, textSections(pageEstimate.written ?? [], shape.headingTexts, locale))] : []),
                 ...queryResultLines(report.queryResults, locale).map((line) => `- ${line}`),
                 ...(titlePreview === undefined ? [] : [L({ ko: `- 노트의 첫 제목을 서식의 제목 칸에 넣고 본문에는 쓰지 않는다: ${titlePreview}`, en: `- The note's first heading fills the template's title box and is not repeated in the body: ${titlePreview}` })]),
                 ...(typedHeadingNumbersOmitted > 0 ? [L({

@@ -58,6 +58,8 @@ export async function readPageEstimate(output: string | Uint8Array): Promise<Pag
 // Hangul can break lines a little differently, so the estimate may be a line or two off (one line of 15 pt is about 3% of a page).
 const NEARLY_FULL = 0.95;
 export const SAFE_FILL = 0.94;
+/** So often a note is to be cut to the length that was set. After that the file is made as it is: the user can shorten it, and a model that went on cutting ended without a file. */
+export const MOST_CUTS = 2;
 /** The highest max_pages that a call can give. */
 export const MOST_PAGES = 99;
 // Fewer lines than this beside the pictures and tables is no page a user would ask for.
