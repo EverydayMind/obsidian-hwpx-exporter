@@ -5,7 +5,7 @@ import { describeAgentAssets, readAgentAsset } from './agentSkills';
 import { inspectDecompositionTemplate } from './decompositionInspection';
 import { RetiredRecordError } from '../src/template-derive/decompositionRecord';
 import { DialectError } from '../src/template-derive/templateMetadata';
-import { DERIVE_TOOL_DEFINITIONS, markerCatalog, DeriveProviderError, resolveDerivation, prepareDerivation, derivationReport, dependenciesCurrent, mergeDependencies, type InputDependency } from './deriveProvider';
+import { DERIVE_TOOL_DEFINITIONS, markerCatalog, DeriveProviderError, userPath, resolveDerivation, prepareDerivation, derivationReport, dependenciesCurrent, mergeDependencies, type InputDependency } from './deriveProvider';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -34,7 +34,7 @@ import { copyOutputAnchorEvidence, type SavedOutputAnchorEvidence } from './outp
 import type { ObservedBlockIndex } from '../src/observedBlockIndex';
 import { deriveBundleBytes, deriveBundleInputSchema, previewDerivedExport, readBoundBytes, validatedBundle, validateBundleDialect } from './derivedExport';
 import { conversionFingerprint } from '../src/conversionFingerprint';
-import { loadNoteTemplate, trialTemplate, templateOverrideWarnings } from './templateLoader';
+import { loadNoteTemplate, resolveNoteTemplate, trialTemplate, templateOverrideWarnings } from './templateLoader';
 import { sameVersion, shortHash } from './inputHash';
 import { resolveDecompositionSave, prepareDecompositionSave, assertDecompositionPathsFree, executeDecompositionSave, type PreparedDecompositionFile } from './decompositionSave';
 import { inspectDeriveStructure } from '../src/template-derive/structure';
@@ -161,8 +161,10 @@ export interface ExportProviderHost {
     name: string;
     version: string;
     options(): ExportOptionsSnapshot;
-    /** Vault paths of the .hwpx templates offered during export. */
+    /** Vault paths of the .hwpx templates offered during export; the default template comes first. */
     templates(): string[];
+    /** The default template chosen in the settings; empty when none is chosen. */
+    defaultTemplate?(): string;
     /** The Markdown note at this Vault path, or null when there is none. */
     readNote(notePath: string): Promise<{ markdown: string; sha256?: string; sizeBytes?: number } | null>;
     resolveTemplateLink?(link: string, notePath: string): string | null;
@@ -180,6 +182,8 @@ export interface ExportProviderHost {
     templateFields?(templatePath: string): Promise<string[]>;
     /** Text that fits on one page of the template, measured by trial conversions. */
     onePageText?(templatePath: string): Promise<OnePageText | null>;
+    /** What a note looks like in the template, one line per part (templateGuide.ts). */
+    templateGuide?(templatePath: string): Promise<string[] | null>;
     /** Whether a file or folder already exists at this Vault path. */
     exists(vaultPath: string): boolean;
     /** Exports a markdown note to a real .hwpx file in the Vault and returns its relative path. */
@@ -210,6 +214,35 @@ class ToolError extends Error {
     constructor(readonly code: string, message: string, readonly retryable = false) {
         super(message);
     }
+}
+
+/** The template a caller asks about: one of the list, or any template of the Vault that a note's `hwpx-template` may name, by its path or as a link. */
+async function askedTemplate(host: ExportProviderHost, asked: unknown, signal?: AbortSignal): Promise<string> {
+    const name = typeof asked === 'string' ? asked.trim().replace(/^\[\[(.+)\]\]$/, '$1') : asked;
+    let vaultPath = '';
+    const same = (path: string) => typeof name === 'string' && (path === name || (!name.includes('/') && path.split('/').pop()!.normalize('NFC').toLowerCase() === name.normalize('NFC').toLowerCase()));
+    if (typeof name === 'string' && /\.hwpx$/i.test(name) && !host.templates().some(same)) try { vaultPath = userPath(name); } catch { /* answered below with the list */ }
+    if (vaultPath && !host.exists(vaultPath)) vaultPath = host.resolveTemplateLink?.(vaultPath, '') ?? '';
+    if (/\.hwpx$/i.test(vaultPath)) { host.assertTemplatePath?.(vaultPath); return vaultPath; }
+    return (await resolveNoteTemplate(host, '', name, signal)).path;
+}
+
+/** The structure of the template in use, for the writer of a new note; empty when it cannot be read. */
+async function templateGuideLines(host: ExportProviderHost, template: string | null, others: boolean, locale: Locale, signal?: AbortSignal): Promise<string[]> {
+    if (!template || !host.templateGuide) return [];
+    let guide: string[] | null = null;
+    try { guide = await host.templateGuide(template); } catch { /* the list is still useful */ }
+    signal?.throwIfAborted();
+    if (!guide?.length) return [];
+    const L = localizer(locale);
+    return ['',
+        L({ ko: `쓸 서식의 구조 (${template}). 왼쪽은 노트에 쓰는 Markdown, 오른쪽은 서식이 한글 문서에서 하는 일이다. 저절로 붙는 기호와 번호는 노트에 적지 않는다(\`## 1. 목적\`이 아니라 \`## 목적\`).`,
+            en: `Structure of the template in use (${template}). Left: the Markdown you write in the note. Right: what the template does in the Hangul document. Do not type symbols and numbers that the template adds by itself (\`## Purpose\`, not \`## 1. Purpose\`).` }),
+        ...guide,
+        L({ ko: '새로 쓰는 노트는 이 구조에 맞춘다. 칸마다 그 칸이 뜻하는 값을 자료에서 찾아 있으면 빠짐없이 적고, 없으면 비워 둔다. 뜻이 다른 값으로 채우지 않는다(날짜를 번호 칸에, 기관 이름을 장소 칸에). 날짜 칸에는 자료에 적힌 이 문서의 날짜를 적고, 자료에 없을 때만 오늘을 적는다. 자료에 맞는 내용이 없는 역할은 쓰지 않는다. 다른 Skill이 정한 제목 줄, 보고 일자·담당 부서 같은 머리 항목, 제목 번호, 결재란의 꼴과 이 구조가 다르면 이 구조를 따른다. 그 Skill에서는 다룰 내용과 사실에 관한 규칙을 따른다.',
+            en: 'Write a new note to fit this structure. For each field, look in the source for the value the field stands for: write every one you find and leave the others empty. Do not fill a field with a value of another kind (a date in a number field, the name of an office in a place field). In a date field write the date of this document given in the source, and today only when the source gives none. Leave out a part the source has nothing for. Where another Skill asks for a different title line, header items such as report date and department, heading numbers or sign-off boxes, follow this structure. From that Skill, follow what to cover and its rules about facts.' }),
+        ...(others ? [L({ ko: '사용자나 켜진 Skill이 다른 서식을 정했으면 `template`에 그 이름을 넣어 다시 부르고 그 서식의 구조를 본다.', en: 'If the user or an active Skill named another template, call this again with its name in `template` and use that structure.' })] : []),
+    ];
 }
 
 /** The length that the user set, as the caller passed it on. */
@@ -268,8 +301,10 @@ return [
     {
         name: 'get_export_options',
         title: L({ ko: 'HWPX 내보내기 설정', en: "HWPX export settings" }),
-        description: L({ ko: 'HWPX Exporter의 현재 설정을 돌려준다: 쓸 수 있는 한글 템플릿(.hwpx) 목록과 각 템플릿의 frontmatter 칸 이름, 결과를 저장할 위치와 파일 이름 규칙, 그림 캡처 설정.', en: "Returns the current HWPX Exporter settings: available Hangul templates (.hwpx) with each template's frontmatter fields, output location and file naming rules, and image capture settings." }),
-        inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+        description: L({ ko: 'HWPX Exporter의 현재 설정을 돌려준다: 쓸 수 있는 한글 템플릿(.hwpx) 목록과 각 템플릿의 frontmatter 칸 이름, 쓸 서식의 구조(칸, 제목 단계·목록·인용문에 서식이 하는 일), 결과를 저장할 위치와 파일 이름 규칙, 그림 캡처 설정. 한글 파일로 낼 새 노트는 이 결과를 보고 쓴다.', en: "Returns the current HWPX Exporter settings: available Hangul templates (.hwpx) with each template's frontmatter fields, the structure of the template in use (its fields and what it does with heading levels, lists and quotes), output location and file naming rules, and image capture settings. Read it before writing a new note that will become a Hangul file." }),
+        inputSchema: { type: 'object', additionalProperties: false, properties: {
+            template: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: '구조를 볼 템플릿의 Vault 경로 또는 목록에서 유일한 파일 이름. 사용자나 Skill이 서식을 정했을 때만 넣는다. 생략하면 설정에 따라 쓰일 템플릿의 구조를 준다.', en: "Template whose structure to show: its Vault path, or a file name unique in the list. Only when the user or a Skill named a template. If omitted, shows the template the settings select." }) },
+        } },
         annotations: { readOnlyHint: true },
         _meta: meta(),
     },
@@ -298,7 +333,7 @@ return [
             required: ['path'],
             properties: {
                 path: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: '점검할 Markdown 노트의 Vault 기준 상대 경로.', en: "Vault-relative path of the Markdown note to check." }) },
-                template: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: 'get_export_options가 준 템플릿 경로 또는 목록에서 유일한 파일 이름. 생략하면 노트의 hwpx-template, 없으면 목록의 첫 템플릿으로 시험한다.', en: "A template path returned by get_export_options, or a file name unique in the list. If omitted, tests with the note's hwpx-template, or the first listed template when none is declared." }) },
+                template: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: 'get_export_options가 준 템플릿 경로 또는 목록에서 유일한 파일 이름. 생략하면 노트의 hwpx-template, 없으면 설정의 기본 템플릿(정하지 않았으면 목록의 첫 템플릿)으로 시험한다.', en: "A template path returned by get_export_options, or a file name unique in the list. If omitted, tests with the note's hwpx-template, else the default template in the settings, else the first listed template." }) },
                 max_pages: { type: 'integer', minimum: 1, maximum: 99, description: L({ ko: '사용자가 분량을 정했을 때만 그 쪽수를 넣는다("한 장짜리"·"1쪽"이면 1). 예상 분량이 이보다 많으면 줄일 양을 알려 준다. 사용자가 분량을 말하지 않았으면 넣지 않는다.', en: 'Only when the user set a length: that number of pages (1 for "a one-page report"). If the estimated length is over it, the result says how much to cut. Leave it out when the user did not mention a length.' }) },
             },
         },
@@ -308,14 +343,14 @@ return [
     {
         name: 'export_note',
         title: L({ ko: 'HWPX 내보내기 실행', en: "Export to HWPX" }),
-        description: L({ ko: 'Markdown 노트를 한글(HWPX) 문서로 내보내어 Vault에 새 .hwpx 파일을 생성한다. 노트의 dataview 표·목록은 내보낼 때의 결과로 바뀌어 들어간다. template을 생략하면 노트의 hwpx-template, 없으면 첫 템플릿을 쓴다. outputPath로 저장 위치를 지정할 수 있다. derive_from과 expected_* 인자는 다른 도구 결과가 준 값을 그대로 옮길 때만 넣고, 직접 지어내지 않는다.', en: "Exports a Markdown note as a Hangul (HWPX) document, creating a new .hwpx file in the Vault. Dataview tables and lists in the note go in as their results at export time. If template is omitted, uses the note's hwpx-template or the first template when none is declared. Set outputPath to choose the destination. Include derive_from and expected_* arguments only when copying values exactly from another tool result; never invent them." }),
+        description: L({ ko: 'Markdown 노트를 한글(HWPX) 문서로 내보내어 Vault에 새 .hwpx 파일을 생성한다. 노트의 dataview 표·목록은 내보낼 때의 결과로 바뀌어 들어간다. template을 생략하면 노트의 hwpx-template, 없으면 설정의 기본 템플릿(정하지 않았으면 첫 템플릿)을 쓴다. outputPath로 저장 위치를 지정할 수 있다. derive_from과 expected_* 인자는 다른 도구 결과가 준 값을 그대로 옮길 때만 넣고, 직접 지어내지 않는다.', en: "Exports a Markdown note as a Hangul (HWPX) document, creating a new .hwpx file in the Vault. Dataview tables and lists in the note go in as their results at export time. If template is omitted, uses the note's hwpx-template, else the default template in the settings, else the first template. Set outputPath to choose the destination. Include derive_from and expected_* arguments only when copying values exactly from another tool result; never invent them." }),
         inputSchema: {
             type: 'object',
             additionalProperties: false,
             required: ['path'],
             properties: {
                 path: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: '내보낼 Markdown 노트의 Vault 기준 상대 경로 (예: "노트.md", "100.내용/보고서.md").', en: "Vault-relative path of the Markdown note to export (e.g. \"Note.md\", \"100.Content/Report.md\")." }) },
-                template: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: 'get_export_options로 확인한 템플릿 경로 또는 목록에서 유일한 파일 이름. 생략하면 노트의 hwpx-template, 없으면 목록의 첫 번째 템플릿을 사용한다.', en: "A template path obtained from get_export_options, or a file name unique in the list. If omitted, uses the note's hwpx-template, or the first listed template when none is declared." }) },
+                template: { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: 'get_export_options로 확인한 템플릿 경로 또는 목록에서 유일한 파일 이름. 생략하면 노트의 hwpx-template, 없으면 설정의 기본 템플릿(정하지 않았으면 목록의 첫 번째)을 사용한다.', en: "A template path obtained from get_export_options, or a file name unique in the list. If omitted, uses the note's hwpx-template, else the default template in the settings, else the first listed template." }) },
                 max_pages: { type: 'integer', minimum: 1, maximum: 99, description: L({ ko: '사용자가 분량을 정했을 때만 그 쪽수를 넣는다("한 장짜리"·"1쪽"이면 1). 예상 분량이 이보다 많으면 저장하지 않고 줄일 양을 알려 준다. 사용자가 분량을 말하지 않았으면 넣지 않는다.', en: 'Only when the user set a length: that number of pages (1 for "a one-page report"). If the estimated length is over it, the note is not saved and the result says how much to cut. Leave it out when the user did not mention a length.' }) },
                 expected_note_sha256: { type: 'string', minLength: 12, maxLength: 64 },
                 expected_template_sha256: { type: 'string', minLength: 12, maxLength: 64 },
@@ -904,11 +939,13 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 fs.rmSync(workDir, { recursive: true, force: true });
             }
         },
-        async get_export_options(_args, signal): Promise<AgentToolResult> {
+        async get_export_options(args, signal): Promise<AgentToolResult> {
             signal?.throwIfAborted();
             const options = host.options();
             const templates = host.templates();
-            const listedTemplates = templates.slice(0, MAX_LISTED);
+            const named = args.template === undefined ? null : await askedTemplate(host, args.template, signal);
+            const chosen = host.defaultTemplate?.() || '', inUse = named ?? (chosen || templates[0]), missing = !!chosen && !templates.includes(chosen);
+            const listedTemplates = named ? [named] : templates.slice(0, MAX_LISTED);
             const templateFieldsList: string[][] = [];
             const onePageValues: (OnePageText | null)[] = [];
             for (const template of listedTemplates) {
@@ -961,21 +998,25 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 const anyShown = listedTemplates.some((_template, index) => index < fieldLimit && templateFieldsList[index].length > 0);
                 return [
                     headerLine,
+                    ...(missing ? [L({ ko: `설정의 기본 템플릿이 템플릿 폴더에 없다: ${chosen}. 이대로는 서식을 정하지 않은 내보내기가 멈춘다. 사용자에게 HWPX Exporter 설정의 '기본 템플릿'에서 다시 고르도록 알린다.`, en: `The default template in the settings is not in the template folder: ${chosen}. An export that names no template will stop. Tell the user to choose it again under "Default template" in the HWPX Exporter settings.` })] : []),
                     ...templateLines,
-                    ...(templates.length > MAX_LISTED ? [moreLine] : []),
+                    ...(named && !templates.includes(named) ? [L({ ko: `이 서식은 템플릿 폴더 밖에 있다. 이 서식으로 만들려면 노트의 frontmatter에 \`hwpx-template: "[[${named}]]"\`를 적고, check_export와 export_note의 template은 비운다.`, en: `This template is outside the template folder. To use it, write \`hwpx-template: "[[${named}]]"\` in the note's frontmatter and leave template empty in check_export and export_note.` })] : []),
+                    ...(!named && templates.length > MAX_LISTED ? [moreLine] : []),
                     ...(truncated ? [L({ ko: `칸 이름은 앞 ${fieldLimit}개 템플릿만 적었다.`, en: `Fields are listed for the first ${fieldLimit} templates only.` })] : []),
                     ...(anyShown ? [fieldsNoteLine] : []),
-                    ...(onePageValues.some(value => value !== null) ? [L({ ko: "요청에 '1쪽'·'한 장'처럼 분량이 있으면 '1쪽이면' 값을 보고 서식을 고르고 초안부터 그 글자 수 안에서 쓴다(제목과 소제목 셋은 뺀 어림). 점검과 저장에는 그 쪽수를 max_pages로 넣는다. 분량을 정하지 않은 요청이면 이 값을 보지 말고 분량을 줄이지 않는다.", en: 'If the request sets a length such as one page, use the "one page" values to choose the template and write the first draft within that many words (an estimate without the title and three headings), and give that number of pages as max_pages to the check and the export. If the request sets no length, ignore these values and do not shorten the note.' })] : []),
+                    ...(onePageValues.some(value => value !== null) ? [L({ ko: "요청에 '1쪽'·'한 장'처럼 분량이 있으면 쓸 템플릿의 '1쪽이면' 값을 보고 초안부터 그 글자 수 안에서 쓴다(제목과 소제목 셋은 뺀 어림). 점검과 저장에는 그 쪽수를 max_pages로 넣는다. 분량을 정하지 않은 요청이면 이 값을 보지 말고 분량을 줄이지 않는다.", en: 'If the request sets a length such as one page, use the "one page" value of the template in use to write the first draft within that many words (an estimate without the title and three headings), and give that number of pages as max_pages to the check and the export. If the request sets no length, ignore these values and do not shorten the note.' })] : []),
                     outputLine,
                     optionsLine,
                 ];
             };
             const hasAnyFields = templateFieldsList.some((fields) => fields.length > 0);
+            const guide = await templateGuideLines(host, named ?? (templates.includes(inUse) ? inUse : null), !named && templates.length > 1, locale, signal);
+            const room = MAX_RESULT_CHARS - guide.join('\n').length - 1;
             let lines = buildLines(listedTemplates.length, false);
-            if (hasAnyFields && lines.join('\n').length > MAX_RESULT_CHARS) {
+            if (hasAnyFields && lines.join('\n').length > room) {
                 for (let limit = listedTemplates.length - 1; limit >= 0; limit--) {
                     const candidate = buildLines(limit, true);
-                    if (candidate.join('\n').length <= MAX_RESULT_CHARS) {
+                    if (candidate.join('\n').length <= room) {
                         lines = candidate;
                         break;
                     }
@@ -983,7 +1024,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                 }
             }
             return {
-                content: [{ type: 'text', text: lines.join('\n') }],
+                content: [{ type: 'text', text: [...lines, ...guide].join('\n') }],
                 structuredContent: {
                     templates: templates.length,
                     templatePaths: templates, templateFolderPath: options.templateFolderPath, markerCatalog, prefixMarkerSupport: 1, variantMarkerSupport: 1, captionFootnoteVariantSupport: 1, contextSpacerSupport: 1, decompositionSupport: 1, ...(host.renderDerived ? { deriveBundleSupport: 1 } : {}),
@@ -1182,7 +1223,7 @@ export function createAgentProvider(host: ExportProviderHost, locale: Locale = g
                     ? L({ ko: '점검만 했습니다. 파일은 아직 만들지 않았습니다. 사용자가 분량(예: 한 장, 1쪽)을 정했으면 마지막 쪽이 거의 차서 넘칠 수 있으니 노트를 두 줄쯤 더 줄이고, 그다음 export_note를 호출하세요.',
                         en: 'This was only a check. No file has been created yet. If the user set a length (for example one page), the last page is almost full and may run over, so cut about two more lines from the note, and then call export_note.' })
                     : L({ ko: '점검만 했습니다. 파일은 아직 만들지 않았습니다. 만들려면 export_note를 호출하세요.', en: 'This was only a check. No file has been created yet. Call export_note to create it.' }),
-                L({ ko: `노트 ${notePath} → 내보내면 ${outputPath} (템플릿 ${template}${loadedTemplate.source === 'default' && templates.length > 1 ? `, 템플릿 ${templates.length}개 중 첫 번째로 시험` : ''})`, en: `Note ${notePath} → export to ${outputPath} (template ${template}${loadedTemplate.source === 'default' && templates.length > 1 ? `, templates: ${templates.length}; testing with the first` : ''})` }),
+                L({ ko: `노트 ${notePath} → 내보내면 ${outputPath} (템플릿 ${template}${loadedTemplate.source !== 'default' ? '' : host.defaultTemplate?.() ? ', 설정의 기본 템플릿' : templates.length > 1 ? `, 템플릿 ${templates.length}개 중 첫 번째로 시험` : ''})`, en: `Note ${notePath} → export to ${outputPath} (template ${template}${loadedTemplate.source !== 'default' ? '' : host.defaultTemplate?.() ? ', the default in the settings' : templates.length > 1 ? `, templates: ${templates.length}; testing with the first` : ''})` }),
                 failure
                     ? L({ ko: `변환 시험: 실패 — ${failure}`, en: `Trial conversion: failed — ${failure}` })
                     : L({ ko: `변환 시험: 성공 · HWPX ${bytes.toLocaleString('en-US')}바이트 (Vault에는 아무것도 만들지 않았다)`, en: `Trial conversion: succeeded · HWPX ${bytes.toLocaleString('en-US')} bytes (nothing was created in the Vault)` }),

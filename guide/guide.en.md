@@ -127,7 +127,7 @@ The template picker lists .hwpx files directly inside the selected template fold
 
 ## Link a template to a note and reuse a sample
 
-Add `hwpx-template: "[[My template.hwpx]]"` to note frontmatter. **Export current note to HWPX** uses that template, even outside the configured template folder, provided it is a visible .hwpx file inside the Vault. An unresolved link produces an error. The **(choose template)** command puts the linked template first; folder exports resolve each note's link separately.
+Add `hwpx-template: "[[My template.hwpx]]"` to note frontmatter. **Export current note to HWPX** uses that template, even outside the configured template folder, provided it is a visible .hwpx file inside the Vault. An unresolved link produces an error. The **(choose template)** command puts the linked template first; folder exports resolve each note's link separately. Without a link, the **Default template** in the settings is used, or the first template by name when none is set.
 
 When Verbex decomposes a sample, it chooses the output filenames. English installations use names such as `<name>_text.md` and `<name>_template.hwpx`; older Korean pairs use `_텍스트.md` and `_템플릿.hwpx`. The Markdown links to its template. Export the text unchanged to reproduce the sample, or replace the content while keeping the structure to reuse the formatting.
 

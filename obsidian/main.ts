@@ -42,6 +42,7 @@ import { captureReport, disabledCaptureLanguages, summarizeDisabledCaptureLangua
 import { inspectTemplate, type TemplateInspection } from '../src/templateInspector';
 import { TemplateFieldsCache, TemplateFileCache } from './templateFieldsCache';
 import { measureOnePageText } from './onePageText';
+import { describeTemplateGuide } from './templateGuide';
 import { stripObsidianComments } from '../src/obsidianComments';
 import {
     isSupportedEmbeddedImagePath,
@@ -89,6 +90,8 @@ type NamingPattern = '{basename}.hwpx' | '{basename}-{yyyyMMdd}.hwpx';
 
 interface HWPXExporterSettings {
     templateFolderPath: string;
+    /** Vault path of the template used when nothing else names one; empty: the first by name. */
+    defaultTemplate: string;
     outputMode: OutputMode;
     fixedOutputFolder: string;
     namingPattern: NamingPattern;
@@ -119,6 +122,7 @@ interface HWPXExporterSettings {
 
 const DEFAULT_SETTINGS: HWPXExporterSettings = {
     templateFolderPath: '',
+    defaultTemplate: '',
     outputMode: 'same_as_source',
     fixedOutputFolder: 'exports/hwpx',
     namingPattern: '{basename}.hwpx',
@@ -277,6 +281,7 @@ export default class HWPXExporterPlugin extends Plugin {
     private preExportTemplates = new Map<string, { mtime: number; size: number; inspection: TemplateInspection }>();
     private templateFieldsCache = new TemplateFieldsCache();
     private onePageTextCache = new TemplateFileCache((bytes) => measureOnePageText(bytes, getLocale()));
+    private templateGuideCache = this.newTemplateGuideCache();
     private agentProvider?: AgentCapabilityProvider;
     private settingTab?: HWPXExporterSettingTab;
 
@@ -375,6 +380,14 @@ export default class HWPXExporterPlugin extends Plugin {
             })
         );
 
+        this.registerEvent(
+            this.app.vault.on('rename', (file: TAbstractFile, oldPath: string) => {
+                if (!oldPath || oldPath !== this.settings.defaultTemplate) return;
+                this.settings.defaultTemplate = file.path;
+                void this.saveSettings();
+            })
+        );
+
         this.settingTab = new HWPXExporterSettingTab(this.app, this);
         this.addSettingTab(this.settingTab);
     }
@@ -422,6 +435,7 @@ export default class HWPXExporterPlugin extends Plugin {
                 thirdPartyLanguages: [...this.settings.thirdPartyLanguages],
             }),
             templates: () => this.getTemplateFilesInSelectedFolder().map((file) => file.path),
+            defaultTemplate: () => this.settings.defaultTemplate,
             resolveTemplateLink: (link, notePath) => this.app.metadataCache.getFirstLinkpathDest(link, notePath)?.path ?? null,
             assertTemplatePath: p => assertVaultRealPath(this.getFileSystemAdapter().getBasePath(), p),
             hasPathCollision: p => hasNormalizedDiskPath(this.getFileSystemAdapter().getBasePath(), p),
@@ -461,6 +475,7 @@ export default class HWPXExporterPlugin extends Plugin {
             inspectTemplate: (templatePath) => inspectTemplate(this.resolveTemplateAbsolutePath(templatePath)),
             templateFields: (templatePath) => fromTemplate(this.templateFieldsCache, templatePath),
             onePageText: (templatePath) => fromTemplate(this.onePageTextCache, templatePath),
+            templateGuide: (templatePath) => fromTemplate(this.templateGuideCache, templatePath),
             // export_note (commit effect): template identity, in-memory render, and the Vault write.
             templateHash: async (templatePath) => {
                 const absolute = this.resolveTemplateAbsolutePath(templatePath);
@@ -551,7 +566,12 @@ export default class HWPXExporterPlugin extends Plugin {
     }
 
     async saveSettings(): Promise<void> {
+        this.templateGuideCache = this.newTemplateGuideCache(); // page breaks before H1 and the like change what it says
         await this.saveData(this.settings);
+    }
+
+    private newTemplateGuideCache(): TemplateFileCache<string[] | null> {
+        return new TemplateFileCache((bytes) => describeTemplateGuide(bytes, getLocale(), this.buildConversionConfig()));
     }
 
     private getFileSystemAdapter(): FileSystemAdapter {
@@ -566,6 +586,7 @@ export default class HWPXExporterPlugin extends Plugin {
         const root = this.getFileSystemAdapter().getBasePath();
         return {
             templates: () => this.getTemplateFilesInSelectedFolder().map(f => f.path),
+            defaultTemplate: () => this.settings.defaultTemplate,
             readNote: async p => ({ markdown: new TextDecoder('utf-8', { fatal: true }).decode(readBoundedPreflightInput(path.join(root, p), TEMPLATE_MAX_BYTES)) }),
             readBytes: async p => new Uint8Array(await this.app.vault.adapter.readBinary(p)),
             readBytesBounded: async (p, max) => readBoundedPreflightInput(path.join(root, p), max),
@@ -1099,7 +1120,8 @@ export default class HWPXExporterPlugin extends Plugin {
 
     private async exportFileAfterTemplatePrompt(file: TFile): Promise<void> {
         try {
-            const preferred = await loadNoteTemplate(this.templateLoaderHost(), file.path);
+            // The person picks from the list, so a default that is gone must not stop the prompt.
+            const preferred = await loadNoteTemplate({ ...this.templateLoaderHost(), defaultTemplate: undefined }, file.path);
             const templatePath = await this.promptTemplatePath(preferred);
             if (templatePath) await this.exportFileWithNotice(file, templatePath);
         } catch (error) { new Notice(L({ ko: `템플릿 선택 실패: ${toErrorMessage(error)}`, en: `Template selection failed: ${toErrorMessage(error)}` }), 10000); }
@@ -1202,7 +1224,20 @@ export default class HWPXExporterPlugin extends Plugin {
         return [root, ...folders].sort((a, b) => a.path.localeCompare(b.path));
     }
 
+    /** The templates offered during export by name, with the default template first. */
     getTemplateFilesInSelectedFolder(): TFile[] {
+        const first = this.settings.defaultTemplate;
+        return this.getTemplateFilesByName().sort((a, b) => Number(b.path === first) - Number(a.path === first));
+    }
+
+    /** The default template is a file of the template folder, so changing to another folder clears it. */
+    async setTemplateFolder(folder: string): Promise<void> {
+        this.settings.templateFolderPath = folder;
+        if (!this.getTemplateFilesByName().some((file) => file.path === this.settings.defaultTemplate)) this.settings.defaultTemplate = '';
+        await this.saveSettings();
+    }
+
+    getTemplateFilesByName(): TFile[] {
         const folderPath = normalizePath(this.settings.templateFolderPath.trim().replace(/^[/\\]+/, ''));
         return this.app.vault.getFiles()
             .filter((file) =>
@@ -1248,10 +1283,7 @@ export default class HWPXExporterPlugin extends Plugin {
             const guidePath = storedPath(folder, 'guide', existingGuides);
             const guideInstalled = !(await adapter.exists(guidePath));
             if (guideInstalled) await this.app.vault.create(guidePath, L({ ko: guide.text, en: guide.enText }));
-            if (this.settings.templateFolderPath !== folder) {
-                this.settings.templateFolderPath = folder;
-                await this.saveSettings();
-            }
+            if (this.settings.templateFolderPath !== folder) await this.setTemplateFolder(folder);
             const kept = bundledTemplates.length - installed + (guideInstalled ? 0 : 1);
             new Notice(L({
                 ko: `${folder}에 템플릿 ${installed}개${guideInstalled ? '와 작성 가이드' : ''}를 넣었습니다.${kept > 0 ? ` 이미 있던 파일 ${kept}개는 그대로 두었습니다.` : ''} 내보내기에 쓰는 서식 파일입니다. 폴더는 설정에서 바꿀 수 있습니다.`,
@@ -1416,12 +1448,34 @@ class HWPXExporterSettingTab extends PluginSettingTab {
                                 }
                                 dropdown.setValue(settings.templateFolderPath);
                                 dropdown.onChange(async (value) => {
-                                    settings.templateFolderPath = value;
-                                    await save();
+                                    await this.plugin.setTemplateFolder(value);
                                     this.refresh();
                                 });
                             });
                         },
+                    },
+                    {
+                        name: L({ ko: '기본 템플릿', en: 'Default template' }),
+                        desc: L({
+                            ko: '내보낼 때 템플릿을 따로 고르지 않았고 노트에도 hwpx-template이 없으면 이 템플릿을 씁니다. AI가 내보낼 때도 같습니다.',
+                            en: 'Used when no template is chosen for an export and the note has no hwpx-template property. This also applies to exports by an AI agent.',
+                        }),
+                        render: (setting) => { setting.addDropdown((dropdown) => {
+                            const templates = this.plugin.getTemplateFilesByName(), chosen = settings.defaultTemplate;
+                            dropdown.addOption('', templates.length
+                                ? L({ ko: `정하지 않음 (이름순 첫 템플릿: ${templates[0].name})`, en: `Not set (first by name: ${templates[0].name})` })
+                                : L({ ko: '정하지 않음', en: 'Not set' }));
+                            for (const file of templates) dropdown.addOption(file.path, file.name);
+                            if (chosen && !templates.some((file) => file.path === chosen)) {
+                                dropdown.addOption(chosen, L({ ko: `${chosen} (템플릿 폴더에 없음)`, en: `${chosen} (not in the template folder)` }));
+                            }
+                            dropdown.setValue(chosen);
+                            dropdown.onChange(async (value) => {
+                                settings.defaultTemplate = value;
+                                await save();
+                                this.refresh();
+                            });
+                        }); },
                     },
                     {
                         name: L({ ko: '동봉 템플릿', en: 'Bundled templates' }),

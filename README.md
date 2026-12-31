@@ -44,6 +44,7 @@ Copy `Sample template.hwpx` (`견본 템플릿.hwpx` in Korean), open it in Hang
 ## Settings
 
 - **Template folder**: the vault folder whose `.hwpx` files are offered on export.
+- **Default template**: the template used when you do not choose one and the note has no `hwpx-template` property. An AI agent's exports follow it too. If it is not set, the first template by name is used. If the file is later removed from the template folder, choose again.
 - **Output**: same folder as the note or a fixed folder, the file name pattern, and numbering on name conflicts.
 - **Conversion**: page break before H1, and blank paragraphs in place of the template's space before (off by default).
 - **Rendered block capture**: Mermaid, SVG files, third-party renderers, light theme, raster scale and capture width.
@@ -53,7 +54,7 @@ Copy `Sample template.hwpx` (`견본 템플릿.hwpx` in Korean), open it in Hang
 
 HWPX Exporter exposes an agentinterop v1 capability provider on its plugin instance. A compatible agent host can read the tool definitions and call them after you approve them in the host:
 
-- `get_export_options`: available templates with the frontmatter fields they print and how much text one page holds, output location, naming and capture settings.
+- `get_export_options`: available templates with the frontmatter fields they print and how much text one page holds, output location, naming and capture settings. It also describes how one template is built: what headings, lists, quotes and styles of the note become in the document, which numbers and symbols the template adds, and where the property values are printed. This is the template the settings select; for another one, give its name or vault path in `template`.
 - `check_export`: a trial conversion of one note in the OS temp folder. It reports the output path, the note's structure, the estimated number of pages, images that cannot be embedded, the number of Dataview queries and their rows, and charts and code blocks that would be drawn or captured. Given the length you asked for (`max_pages`), it says how much to cut. Nothing is written to the vault.
 - `export_note`: exports a note to a new `.hwpx` file. This is a *commit* tool: the host shows the exact file to be created and asks you before anything is written. It never writes into hidden folders and never replaces an existing file, with one exception: when a document is made again from a corrected draft in the same conversation, the host can ask you to replace the file made earlier, as long as nobody changed it. With `max_pages`, a note that runs longer is held back first, with the amount to cut. If it is still longer after two cuts, the document is made as it is, with the estimated number of pages.
 

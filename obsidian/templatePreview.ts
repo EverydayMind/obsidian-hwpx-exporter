@@ -24,7 +24,7 @@ export async function previewTemplateExport(
     const note = userPath(args.note_path);
     if (!/\.md$/i.test(note)) throw new DeriveProviderError('INVALID_ARGUMENT', 'Markdown note required.');
     await readBoundBytes(host, note, args.expected_note_sha256);
-    const loaded = await loadNoteTemplate(host, note, undefined, args.expected_template_sha256, signal);
+    const loaded = await loadNoteTemplate({ ...host, defaultTemplate: undefined }, note, undefined, args.expected_template_sha256, signal);
     if (loaded.source !== 'frontmatter') throw new DeriveProviderError('INVALID_ARGUMENT', 'Template preview requires note hwpx-template.');
     const dependencies = [
         { path: note, sha256: args.expected_note_sha256 },

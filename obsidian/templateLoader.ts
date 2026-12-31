@@ -10,6 +10,8 @@ import { isHashOrPrefix, sameVersion } from './inputHash';
 export const TEMPLATE_MAX_BYTES = 32 * 1024 * 1024;
 export interface TemplateLoaderHost {
     templates(): string[];
+    /** The default template chosen in the settings; empty when none is chosen. */
+    defaultTemplate?(): string;
     readNote(notePath: string): Promise<{ markdown: string } | null>;
     readBytes(vaultPath: string): Promise<Uint8Array | null>;
     readBytesBounded?(vaultPath: string, maxBytes: number): Promise<Uint8Array | null>;
@@ -86,7 +88,13 @@ export async function resolveNoteTemplate(
             host.assertTemplatePath?.(chosen);
             source = 'frontmatter';
         } else {
-            chosen = host.templates()[0];
+            const templates = host.templates(), configured = host.defaultTemplate?.();
+            // A chosen default that is gone is an error, never another template.
+            if (configured && !templates.includes(configured)) throw new DeriveProviderError('NOT_FOUND', L({
+                ko: `설정의 기본 템플릿이 템플릿 폴더에 없습니다: ${configured}. HWPX Exporter 설정의 '기본 템플릿'에서 다시 고르세요.`,
+                en: `The default template in the settings is not in the template folder: ${configured}. Choose it again under "Default template" in the HWPX Exporter settings.`,
+            }));
+            chosen = configured || templates[0];
             source = 'default';
             if (!chosen) throw new DeriveProviderError('NO_TEMPLATE', 'No configured HWPX template.');
         }
